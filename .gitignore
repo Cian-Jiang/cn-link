@@ -9,3 +9,10 @@ web/dist/
 *.db
 *.db-*
 __pycache__/
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.grok/
+.opencode/
