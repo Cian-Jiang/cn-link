@@ -1251,3 +1251,15 @@ footer {
   }
 }
 .update-confirm { flex-basis: 100%; } .update-confirm p {margin-bottom: 10px;}
+
+.web-plan {
+  background: #f0faf7;
+  padding: 16px;
+  border-radius: 12px;
+  margin: 16px 0;
+  overflow-wrap: anywhere;
+}
+.web-plan code { font-size: 13px; }
+.web-plan a { color: var(--accent); }
+.web-plan a svg { vertical-align: middle; }
+.web-access p { overflow-wrap: anywhere; }

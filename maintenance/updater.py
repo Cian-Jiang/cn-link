@@ -1,6 +1,7 @@
 """Host-side CN-Link maintenance worker. No HTTP listener or Docker socket in the web app."""
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import platform
@@ -61,6 +62,7 @@ class Worker:
         self.dc = ["docker", "compose", "-f", str(ROOT/"compose.yaml"), "-p", args.project, "--env-file", str(self.env)]
         self.base = ROOT/".local"/"updates"/args.project
         self.pending = self.base/"app-pending.json"
+        self.web_backup = self.base/"web-previous.env"
         self.backup = self.base/"app-backup"
         self.requests = self.base/"requests"
         self.status = self.base/"status"/"state.json"
@@ -72,10 +74,13 @@ class Worker:
         if self.s.get("Busy"):
             self.s.update(Message="上次任务中断，请核对运行版本和服务状态", Failed=True)
         self.s.update(Busy=False, AppUpdating=False, AppLatest="", AppCurrent="", KernelPackage=self.package, Latest="", KernelCandidate="", KernelInstalled="", Checked=0)
-        for action in ACTIONS:
+        self.s.update(WebSupported=(ROOT/"maintenance/access.sh").is_file(), WebChanging=False, WebPlan=None)
+        for action in (*ACTIONS, *(p.name for p in self.requests.glob("web-*"))):
             if (self.requests/action).is_dir():
                 (self.requests/action).rmdir()
                 self.s.update(Message="助手启动前的请求已取消，请重新提交", Failed=True)
+        if self.web_backup.exists():
+            self.restore_web()
         if self.pending.exists():
             self.recover_app()
             self.s.update(Busy=False, AppUpdating=False)
@@ -267,7 +272,84 @@ class Worker:
             raise ValueError("更新未通过检查，已恢复原版本")
         return "更新完成，网关已就绪"
 
+    def web_plan(self, ip, port):
+        if not 1 <= port <= 65535:
+            raise ValueError("管理端口应为 1–65535")
+        fingerprint = ""
+        if ip:
+            if str(ipaddress.IPv4Address(ip)) != ip:
+                raise ValueError("请填写公网 IPv4")
+            fingerprint = run("bash", "maintenance/access.sh", "certificate", ip).split("=", 1)[1]
+        return dict(IP=ip, Port=port, Fingerprint=fingerprint)
+
+    def restore_web(self):
+        self.publish(WebChanging=False, WebPlan=None, WebMessage="正在恢复原管理入口")
+        self.write_env(self.web_backup.read_text())
+        self.restart("cn-link")
+        self.web_backup.unlink()
+        self.publish(WebMessage="新入口未通过检查或未及时登录，已恢复原管理入口", WebFailed=True)
+
+    def write_env(self, data):
+        tmp = self.env.with_name(self.env.name+".web-tmp")
+        with tmp.open("w") as f:
+            f.write(data)
+        tmp.replace(self.env)
+
+    def change_web(self, action, ip, port):
+        if self.pending.exists() or self.web_backup.exists():
+            raise ValueError("上次任务尚未恢复，请检查助手日志")
+        plan = self.web_plan(ip, port)
+        if action == "prepare":
+            self.publish(WebPlan=plan, WebMessage="", WebFailed=False)
+            return "管理入口已准备好，等待确认"
+        if self.s.get("WebPlan") != plan:
+            raise ValueError("入口或证书已变化，请重新预览")
+        # Only replace the three installer-owned settings. Keep all unrelated
+        # lines, in particular the quoted password, verbatim.
+        original = self.env.read_text()
+        lines = [line for line in original.splitlines()
+                 if not re.match(r"^\s*(export\s+)?(WEB_PORT|WEB_PUBLIC_IP|WEB_MAPPING)\s*=", line)]
+        lines.extend([f"WEB_PORT={port}", f"WEB_PUBLIC_IP={ip}"])
+        if ip:
+            lines.append("WEB_MAPPING=0.0.0.0:${WEB_PORT}:8443")
+        staged = "\n".join(lines)+"\n"
+        confirmation = self.requests/"web-login"
+        if confirmation.is_dir():
+            confirmation.rmdir()
+        tmp = self.web_backup.with_suffix(".tmp")
+        tmp.write_text(original)
+        tmp.replace(self.web_backup)
+        try:
+            self.publish(WebChanging=True, WebMessage="正在切换管理入口", WebFailed=False)
+            self.write_env(staged)
+            self.restart("cn-link")
+            target = "8443" if ip else "8080"
+            bound = self.compose("port", "cn-link", target)
+            if bound != f"{'0.0.0.0' if ip else '127.0.0.1'}:{port}":
+                raise RuntimeError("Unexpected web port mapping")
+            if ip:
+                if "CN_LINK_FIREWALL=0" not in lines:
+                    run("bash", "maintenance/access.sh", "open", str(port))
+                self.publish(WebMessage="新入口已启动，等待在新地址登录")
+                deadline = time.monotonic() + 180
+                while not confirmation.is_dir():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("No login at the new address")
+                    time.sleep(1)
+                confirmation.rmdir()
+            self.web_backup.unlink()
+        except Exception:
+            self.restore_web()
+            raise ValueError(self.s["WebMessage"])
+        self.publish(WebPlan=None, WebChanging=False, WebMessage="管理入口设置已生效", WebFailed=False)
+        return "管理入口设置已生效"
+
     def execute(self, action):
+        match = re.fullmatch(r"web-(prepare|apply)-([0-9.]{0,15})-([0-9]{1,5})", action)
+        if match:
+            return self.change_web(match[1], match[2], int(match[3]))
+        if self.web_backup.exists():
+            raise ValueError("管理入口尚未恢复，请检查宿主机助手日志")
         if self.pending.exists():
             raise ValueError("上次升级尚未恢复，请检查宿主机助手日志")
         if action == "cn-link":
@@ -296,21 +378,31 @@ class Worker:
                 self.status.touch(exist_ok=True)
         threading.Thread(target=heartbeat, daemon=True).start()
         while True:
-            for action in ACTIONS:
+            for action in (*ACTIONS, *(p.name for p in self.requests.glob("web-*"))):
                 path = self.requests/action
                 if not path.is_dir():
                     continue
-                self.publish(Busy=True, AppUpdating=action == "cn-link", Failed=False, Message="正在检查版本" if action == "check" else "正在准备更新")
+                if action == "web-login":
+                    path.rmdir()
+                    continue
+                web = action.startswith("web-")
+                message = "正在检查版本" if action == "check" else "正在准备更新"
+                self.publish(Busy=True, AppUpdating=action == "cn-link", Failed=False,
+                             Message="正在处理管理入口" if web else message)
                 path.rmdir()
                 try:
                     self.publish(Message=self.execute(action), Failed=False)
                 except ValueError as exc:
+                    if web:
+                        self.publish(WebMessage=str(exc), WebFailed=True, WebPlan=None)
                     self.publish(Message=str(exc), Failed=True)
                 except Exception as exc:
+                    if web:
+                        self.publish(WebMessage="无法更改管理入口，请检查助手日志、证书和端口", WebFailed=True, WebPlan=None)
                     print(type(exc).__name__, flush=True)
                     self.publish(Message="任务失败，请检查宿主机更新助手日志及运行版本", Failed=True)
                 finally:
-                    self.publish(Busy=False, AppUpdating=False)
+                    self.publish(Busy=False, AppUpdating=False, WebChanging=False)
             time.sleep(1)
 
 
@@ -323,5 +415,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.kernel_package and (platform.system() != "Linux" or os.geteuid() != 0):
         parser.error("Kernel package updates require a Linux host with root privileges")
-    os.environ.pop("MIHOMO_VERSION", None)
+    for name in ("MIHOMO_VERSION", "WEB_PORT", "WEB_PUBLIC_IP", "WEB_MAPPING"):
+        os.environ.pop(name, None)
     Worker(args).serve()

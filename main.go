@@ -109,7 +109,7 @@ func (g *gateway) status() object {
 		}
 		feeds = append(feeds, object{"ID": f.ID, "Name": f.Name, "Updated": f.Updated, "Local": f.local(), "Pending": len(f.Pending), "Next": f.nextUpdate(), "Hours": f.Hours, "Remaining": f.Remaining, "Expires": f.Expires, "Nodes": nodes, "Error": f.Error, "Fetching": g.fetching[f.ID]})
 	}
-	return object{"DefaultProbes": defaultProbes(), "Filters": append([]NodeFilter{}, c.Filters...), "Settings": c.Settings, "Peers": ps, "Feeds": feeds, "Order": append([]string{}, c.Order...), "Events": append([]Event{}, g.events...), "WireGuard": ok && g.wgOK, "Running": g.running, "Active": g.active, "Fault": g.fault, "Probing": g.probing}
+	return object{"WebAccess": webAccess(), "DefaultProbes": defaultProbes(), "Filters": append([]NodeFilter{}, c.Filters...), "Settings": c.Settings, "Peers": ps, "Feeds": feeds, "Order": append([]string{}, c.Order...), "Events": append([]Event{}, g.events...), "WireGuard": ok && g.wgOK, "Running": g.running, "Active": g.active, "Fault": g.fault, "Probing": g.probing}
 }
 func (g *gateway) measure(ids []string) error {
 	g.mu.Lock()
@@ -282,6 +282,11 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	switch op {
 	case "login", "logout", "password":
 		err = s.account(w, r, op, a)
+		if err == nil && op == "login" && r.TLS != nil {
+			confirmPublicLogin()
+		}
+	case "web-prepare", "web-apply":
+		err = requestWebAccess(op, a.Settings)
 	case "upload":
 		err = s.upload(w, r)
 	case "feed":
@@ -361,5 +366,10 @@ func main() {
 	}
 	go g.run()
 	srv := http.Server{Addr: ":8080", Handler: handler(g), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	if host := os.Getenv("WEB_PUBLIC_IP"); host != "" {
+		srv.Addr = "127.0.0.1:8080"
+		go func() { log.Fatal(srv.ListenAndServe()) }()
+		log.Fatal(publicHTTPS(host, os.Getenv("WEB_PORT"), srv.Handler))
+	}
 	log.Fatal(srv.ListenAndServe())
 }

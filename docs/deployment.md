@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [使用教程](user-guide.md) · [常见问题](troubleshooting.md)
 
-一键安装无需复制源码。安装后在 VPS 的 `/opt/cn-link` 目录执行维护命令。SSH 转发命令在自己的电脑上执行。
+已发布版本的一键安装无需复制源码。安装后在 VPS 的 `/opt/cn-link` 目录执行维护命令。SSH 转发命令在自己的电脑上执行。
 
 ## 一键部署预编译镜像
 
@@ -12,7 +12,9 @@
 curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/install.sh | sudo bash
 ```
 
-使用 root 登录时去掉 sudo。初次安装时可填写 WireGuard UDP 端口和后台 TCP 端口，直接回车分别使用 51820、8080。密码留空时自动生成。希望以后从网页升级时，在“启用网页组件更新助手”提示下输入 y。默认不开启宿主机内核升级。随后检查[防火墙和云安全组](#vps-防火墙和云安全组)，再按[管理入口](#管理入口)登录。
+使用 root 登录时去掉 sudo。初次安装时可填写 WireGuard UDP 端口和后台 TCP 端口，直接回车分别使用 51820、8080。密码留空时自动生成。要直接通过公网访问，选择 y 并输入 VPS 公网 IPv4。公网模式需要 OpenSSL 1.1.1 或更高版本。希望以后从网页修改入口或升级时，在“启用后台访问设置和组件更新助手”提示下输入 y。默认不开启宿主机内核升级。随后检查[防火墙和云安全组](#vps-防火墙和云安全组)，再按[管理入口](#管理入口)登录。
+
+**旧版升级**　v1.0.1 和 v1.0.2 的用户要使用“后台访问”，请先[备份](#备份恢复和更新)，再运行上面的一键安装命令，保留原数据卷并安装配套的 Compose、更新助手和证书脚本。只在组件更新中升级网关镜像，旧助手无法切换入口。安装时可继续选择仅本机访问，稍后在网页切换。
 
 无人值守部署时，在 root 的 Shell 中执行以下示例。可预设 `ADMIN_PASSWORD`。省略时自动生成，非交互模式只写入只有 root 能读取的 `/opt/cn-link/.env`。请勿把密码写进公开脚本。
 
@@ -25,13 +27,15 @@ CN_LINK_NONINTERACTIVE=1 WG_HOST=vpn.example.com WG_PORT=51820 WEB_PORT=8080 bas
 
 ### 手动和离线安装
 
-从[同一发行版](https://github.com/Cian-Jiang/cn-link/releases)下载 `compose.yaml` 和对应的 `cn-link-amd64.tar.gz`、`cn-link-386.tar.gz`、`cn-link-arm64.tar.gz` 或 `cn-link-armv7.tar.gz`。使用 `docker load -i 文件名` 导入网关。完全离线时还需在联网设备上为目标架构拉取 Compose 指定的 Mihomo 镜像，使用 docker save 导出并在 VPS 上 docker load。按下表创建 .env，再运行 `docker compose up -d --no-build --pull never`。如需网页更新，将同版 updater.py 放进 maintenance 目录，按下文启用。
+从[同一发行版](https://github.com/Cian-Jiang/cn-link/releases)下载 `compose.yaml` 和对应的 `cn-link-amd64.tar.gz`、`cn-link-386.tar.gz`、`cn-link-arm64.tar.gz` 或 `cn-link-armv7.tar.gz`。使用 `docker load -i 文件名` 导入网关。完全离线时还需在联网设备上为目标架构拉取 Compose 指定的 Mihomo 镜像，使用 docker save 导出并在 VPS 上 docker load。按下表创建 .env，再运行 `docker compose up -d --no-build --pull never`。如需网页更新，将同版 updater.py 和 access.sh（如提供）放进 maintenance 目录，按下文启用。
 
 ## 从源码在 Linux VPS 上启动
 
 需要可用的 Docker Compose、内核 WireGuard、nftables、网络命名空间、`/dev/net/tun` 和公网 UDP 入站。容器使用 NET_ADMIN，规则只应用于两个容器共享的网络命名空间。不要改用 host 网络。先确认 VPS、Docker 与家中 LAN 不和默认隧道网段 `10.77.0.0/24` 重叠。
 
-在仓库目录首次执行，下列命令只在没有 .env 时创建文件。
+如需用本地源码构建并使用交互式安装流程，在项目根目录执行 `sudo bash install.sh --local`。源码构建不能通过网页直接升级到正式版。
+
+也可以手动部署。在仓库目录首次执行，下列命令只在没有 .env 时创建文件。
 
 ```sh
 umask 077
@@ -45,7 +49,8 @@ test -e .env || cp .env.example .env
 | ADMIN_PASSWORD | 首次创建管理员的密码，10–72 字节。可用 `openssl rand -hex 24` 生成。后续在网页修改，修改 .env 不会重置数据库里的密码。 |
 | WG_HOST | 客户端连接的 VPS 公网 IPv4 或域名，不带端口。可留空，在 VPN 页面填写后再下载配置。 |
 | WG_PORT | 默认 51820，宿主机映射到容器 51820/UDP。首次初始化也用作导出端口。之后改映射时同步调整网页的对外端口，重新导出客户端配置。 |
-| WEB_PORT | 管理网页绑定宿主机 127.0.0.1，默认 8080/TCP。 |
+| WEB_PORT | 管理网页端口，默认 8080/TCP。 |
+| WEB_PUBLIC_IP | 安装器使用的公网 IPv4，留空表示仅本机。安装器和助手会同步管理端口映射和证书。 |
 | WG_BIND | 可选。默认 0.0.0.0。本机预览时设为 127.0.0.1，避免对外开放 WireGuard。 |
 
 ```sh
@@ -61,31 +66,39 @@ docker compose logs --tail 30 cn-link
 | 安装时填写 | 回车默认值 | 公网入站 |
 | --- | --- | --- |
 | WireGuard 端口 `WG_PORT` | `51820/UDP` | 放行实际填写的 UDP 端口，供家庭路由器连接 |
-| 后台端口 `WEB_PORT` | `8080/TCP` | 无需放行，后台只在 VPS 的 `127.0.0.1` 监听 |
+| 后台端口 `WEB_PORT` | `8080/TCP` | 仅在选择公网 HTTPS 时放行实际填写的 TCP 端口 |
 
-**VPS 本机**　首次安装成功后，脚本会为已运行的 UFW 添加 IPv4 UDP 规则，或为 firewalld 默认 IPv4 路由对应的区域添加即时和永久规则。两者同时运行时优先处理 firewalld。不会启用已关闭的防火墙、清空规则或放行管理端口。仅有自定义防火墙、无法识别区域或添加失败时，安装器会提示手动核对。已有配置的升级不会改防火墙。要自行管理规则，可以下载脚本后执行 `sudo CN_LINK_FIREWALL=0 bash install.sh`。
+**VPS 本机**　安装器会为运行中的 UFW 或 firewalld 添加所需规则，两者同时运行时优先处理 firewalld。首次安装放行 WireGuard UDP 端口，启用公网后台或修改其端口时放行相应 TCP 端口。不会启用已关闭的防火墙或清空原有规则。要自行管理防火墙，可用 `sudo CN_LINK_FIREWALL=0 bash install.sh --local`。
 
-**云安全组**　在服务商控制台为 VPS 添加一条 UDP 入站规则，目标端口填实际的 `WG_PORT`。例如选了 `52987`，就放行 `52987/UDP`。如果只允许固定家庭公网 IPv4 连接，可将来源限定为该地址加 `/32`。[Docker 映射可能绕过 UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)，建议在云安全组落实来源限制。
-
-**核对映射**　在安装目录运行 `sudo docker compose ps`，检查显示的宿主机端口。用路由器或手机连接后，在网页查看最近握手和流量。若以后更换端口，修改 .env 并重建容器。更换 WireGuard 端口还要同步修改防火墙、云安全组和网页的公网端口，重新导出客户端配置。
+**云安全组**　在服务商控制台放行同样的入站端口。例如 WireGuard 选 `52987`，公网后台选 `19874`，则放行 `52987/UDP` 和 `19874/TCP`。只在本机访问时无需为后台添加云规则。建议只允许自己的管理来源 IP 访问后台。[Docker 端口映射可能绕过 UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)，请在云安全组落实来源限制。
 
 ## 管理入口
 
-第一次可从自己的电脑通过 SSH 访问。将下面的占位地址换成真实 VPS，浏览器打开 [本机入口](http://127.0.0.1:18080)。
+### 公网 IPv4 加自定义端口
+
+1. 安装完成时保存终端打印的 HTTPS 地址、证书 SHA-256 指纹和到期日。每个公网 IPv4 对应一份本机生成的自签名证书，无需打开额外端口。浏览器首次访问通常会提示证书不受信任。
+2. 在浏览器中打开安装器给出的地址，例如 `https://203.0.113.10:19874`。在证书详情中查看 **证书 SHA-256 指纹**，与安装终端显示的值完整核对。确认一致后，按浏览器提供的方式信任这份证书，再输入管理员密码。若浏览器无法查看指纹、证书已过期或指纹不匹配，请停止登录并核对 VPS 配置。
+3. 在 VPS 终端可随时重新查询指纹。请将示例 IPv4 替换为后台地址。
+
+```sh
+sudo openssl x509 -in /opt/cn-link/.local/https/203.0.113.10/server.crt -noout -fingerprint -sha256 -enddate
+```
+
+证书有效期 365 天。安装器在同一 IP 下复用有效证书，剩余不足一天时再次运行安装器会重新生成。更换 IP 或证书后，需重新核对指纹。不同设备可能需要分别信任。证书目录包含私钥 `server.key`，请勿共享。公网模式只提供 HTTPS，明文 HTTP 无法登录。
+
+**更改端口或关闭公网入口**　新版网关和宿主机助手都已就绪时，直接使用[设置 → 后台访问](user-guide.md#7-在网页更改管理入口)。助手保存当前环境文件并重建容器。开启公网或更改公网地址、端口时，只有通过新 HTTPS 入口成功登录才会保留修改。网关启动失败、端口映射失败或公网入口就绪后 3 分钟内没有成功登录，助手会尝试恢复旧配置。若助手意外中断并留有未完成记录，下次启动会先恢复。只切换到本机时，助手核对本机映射和网关状态，通过后不会要求再次登录确认。
+
+如果没有启用新版助手，仍可重新运行安装器，选择“修改后台访问方式或端口”。关闭公网或更换端口后，旧的端口映射会取消。为避免误删共用规则，助手和安装器都不会删除旧的防火墙或云安全组规则，请按需清理。
+
+非交互安装可设置 `CN_LINK_NONINTERACTIVE=1 WEB_PUBLIC_IP=203.0.113.10 WEB_PORT=19874`。重新运行时省略这两个变量会沿用原值，显式设置 `WEB_PUBLIC_IP=` 可切回仅本机。
+
+### 仅本机访问
+
+后台只监听 VPS 本机。将下面的占位地址和后台端口换成实际值，在自己电脑上执行，再打开[本机入口](http://127.0.0.1:18080)。
 
 ```sh
 ssh -N -L 18080:127.0.0.1:8080 user@vps.example.com
 ```
-
-如需手机直接管理，将域名指向 VPS，由同机 HTTPS 反向代理转发到 `127.0.0.1:8080`，保留 Host 并覆盖 `X-Forwarded-Proto` 为 `https`。例如使用已部署的 Caddy 时，可在其配置中加入下列站点并换成自己的域名。
-
-```caddyfile
-gateway.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
-
-证书和域名由反向代理管理，Compose 不代办。保留一个不依赖本 VPN 的维护入口，例如未加入 VPN 的电脑或手机蜂窝网络。
 
 ### 首次登录
 
@@ -119,11 +132,10 @@ docker compose start
 
 默认安装下最近一次升级前的数据保存在 `/opt/cn-link/.local/updates/cn-link/app-backup/`，含私钥和订阅凭据。仅允许管理员访问。下次升级会替换这份副本。若自动恢复未完成，请保留该目录，检查 `sudo journalctl -u cn-link-updater -n 50`，排除磁盘或 Docker 故障后执行 `sudo systemctl restart cn-link-updater`。请勿删除正在恢复的数据卷。
 
-**v1.0.1 用户**　先备份，再在原 VPS 上执行一次本文开头的一键安装命令。已有 .env 和数据卷会保留。提示启用更新助手时选 y。此处为首次接入，网页自动回滚从之后的网页升级开始生效。
 
 ## 启用网页组件更新
 
-网页始终可以查看运行版本。要让网页执行升级，在宿主机上启动项目自带的更新助手。需要 Python 3.9 或更高版本和 Docker Compose。助手没有网络监听端口，网页容器只写入固定任务目录、读取结果。不要把 Docker socket 挂给管理后台。助手本身有 Docker 操作权限，请确保项目、配置和助手脚本只能由受信任的管理员修改。
+网页始终可以查看运行版本。要让网页执行升级，在宿主机上启动项目自带的更新助手。需要 Python 3.9 或更高版本和 Docker Compose。助手没有网络监听端口，网页容器只写入固定任务目录、读取结果。不要把 Docker socket 挂给管理后台。助手本身有 Docker 操作权限，请确保项目、配置和助手脚本只能由受信任的管理员修改。网页访问设置还需要同版本的 `maintenance/access.sh`，开启 HTTPS 需安装 OpenSSL。安装时选择 `CN_LINK_FIREWALL=0` 的部署也会跳过助手的自动放行。
 
 以下示例假设项目在 `/opt/cn-link`，Compose 项目名为 `cn-link`，环境文件为项目根目录的 `.env`。在项目目录执行 `docker compose ps` 核对名称。自定义部署时，助手的 `--project` 和 `--env-file` 必须与原部署一致。使用项目自带的 compose.yaml，助手不会加载额外的 Compose 覆盖文件。
 

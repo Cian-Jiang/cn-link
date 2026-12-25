@@ -4,6 +4,8 @@ services:
     restart: unless-stopped
     cap_add: [NET_ADMIN]
     environment:
+      WEB_PUBLIC_IP: ${WEB_PUBLIC_IP:-}
+      WEB_PORT: ${WEB_PORT:-8080}
       WG_HOST: ${WG_HOST:-}
       WG_PORT: ${WG_PORT:-51820}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
@@ -14,9 +16,10 @@ services:
       net.ipv6.conf.all.forwarding: "0"
     ports:
       - "${WG_BIND:-0.0.0.0}:${WG_PORT:-51820}:51820/udp"
-      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+      - "${WEB_MAPPING:-127.0.0.1:${WEB_PORT:-8080}:8080}"
     volumes:
       - state:/srv/data
+      - ./.local/https/${WEB_PUBLIC_IP:-off}:/run/cn-link-tls:ro
       - core:/srv/core
       - ./.local/updates/${COMPOSE_PROJECT_NAME}/requests:/updates/requests
       - ./.local/updates/${COMPOSE_PROJECT_NAME}/status:/updates/status:ro

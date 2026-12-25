@@ -47,7 +47,18 @@ export type Feed = {
   Fetching: boolean;
   Nodes: NodeInfo[];
 };
+export type WebSettings = {
+  IP: string;
+  Port: number;
+  Available: boolean;
+  Busy: boolean;
+  Changing: boolean;
+  Plan: { IP: string; Port: number; Fingerprint: string } | null;
+  Message: string;
+  Failed: boolean;
+};
 export type State = {
+  WebAccess: WebSettings;
   DefaultProbes: string[];
   Peers: Peer[];
   Feeds: Feed[];

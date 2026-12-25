@@ -3,13 +3,24 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
+type webPlan struct {
+	IP          string
+	Port        int
+	Fingerprint string
+}
+
 type updateStatus struct {
+	WebSupported, WebChanging, WebFailed                                                    bool
+	WebMessage                                                                              string
+	WebPlan                                                                                 *webPlan
 	Online, Busy, Failed, AppUpdating                                                       bool
 	Message, Latest, AppLatest, AppCurrent, KernelPackage, KernelInstalled, KernelCandidate string
 	Checked                                                                                 int64
@@ -91,4 +102,56 @@ func queueUpdate(action, target string) error {
 		return errors.New("无法提交任务，请检查更新助手")
 	}
 	return nil
+}
+
+func webAccess() object {
+	u := updateState()
+	port, _ := strconv.Atoi(os.Getenv("WEB_PORT"))
+	if port == 0 {
+		port = 8080
+	}
+	return object{"IP": os.Getenv("WEB_PUBLIC_IP"), "Port": port, "Available": u.Online && u.WebSupported,
+		"Busy": u.Busy, "Changing": u.WebChanging, "Plan": u.WebPlan, "Message": u.WebMessage, "Failed": u.WebFailed}
+}
+
+func requestWebAccess(op string, settings Settings) error {
+	updateMu.Lock()
+	defer updateMu.Unlock()
+	s := updateState()
+	if !s.Online || !s.WebSupported {
+		return errors.New("请先启用支持后台访问设置的宿主机助手")
+	}
+	if s.Busy {
+		return errors.New("已有维护任务正在执行")
+	}
+	ip := strings.TrimSpace(settings.Host)
+	if ip != "" {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil || !addr.Is4() || !publicIP(addr) {
+			return errors.New("请填写公网 IPv4 地址，不含协议和端口")
+		}
+	}
+	if settings.Port < 1 || settings.Port > 65535 {
+		return errors.New("管理端口应为 1–65535")
+	}
+	port := strconv.Itoa(settings.Port)
+	if ip == os.Getenv("WEB_PUBLIC_IP") && port == os.Getenv("WEB_PORT") {
+		return errors.New("管理入口未改变")
+	}
+	if op == "web-apply" && (s.WebPlan == nil || s.WebPlan.IP != ip || s.WebPlan.Port != settings.Port) {
+		return errors.New("请重新预览管理入口")
+	}
+	if err := os.Mkdir("/updates/requests/"+op+"-"+ip+"-"+port, 0700); err != nil {
+		return errors.New("无法提交入口设置，请检查助手")
+	}
+	return nil
+}
+
+// Only a successful login served by the requested TLS listener proves that
+// the new public endpoint can be reached.
+func confirmPublicLogin() {
+	s := updateState()
+	if s.WebChanging && s.WebPlan != nil && s.WebPlan.IP != "" && s.WebPlan.IP == os.Getenv("WEB_PUBLIC_IP") && strconv.Itoa(s.WebPlan.Port) == os.Getenv("WEB_PORT") {
+		_ = os.Mkdir("/updates/requests/web-login", 0700)
+	}
 }

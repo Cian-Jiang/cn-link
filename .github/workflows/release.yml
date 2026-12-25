@@ -52,7 +52,7 @@ jobs:
           mkdir release
           sed "s|^    build: \\.$|    image: $IMAGE:$VERSION|" compose.yaml > release/compose.yaml
           sed "s/^VERSION=latest$/VERSION=$VERSION/" install.sh > release/install.sh
-          cp maintenance/updater.py release/
+          cp maintenance/updater.py maintenance/access.sh release/
           ADMIN_PASSWORD=check-only docker compose -f release/compose.yaml config --images | grep -Fx "$IMAGE:$VERSION"
           git archive --prefix=cn-link/ HEAD | tar xf - -C "$RUNNER_TEMP"
           docker run --rm -v "$RUNNER_TEMP/cn-link:/src" -w /src golang:1.27-alpine go mod vendor
@@ -75,7 +75,9 @@ jobs:
 
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
 
-          已启用新版助手时，可在“设置 → 组件更新”中升级 CN-Link。v1.0.1 用户首次接入请执行上面的命令并启用助手。
+          在“设置 → 后台访问”可切换仅本机或公网 HTTPS，修改管理端口并预览证书指纹。新公网入口就绪后 3 分钟内未登录，助手会尝试恢复原入口。默认仅本机访问。
+
+          **旧版接入**　v1.0.1 和 v1.0.2 用户请先备份，再执行上面的命令一次并启用助手。单独更新镜像不会更新 Compose 和助手。详见[部署说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)。
 
           CN-Link 原创代码使用 MIT。链接 Mihomo 的网关程序按 GPLv3 分发，对应源码及 Go 依赖见 cn-link-source.tar.gz。
           NOTES

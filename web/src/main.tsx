@@ -47,6 +47,7 @@ import {
   type Feed,
 } from "./api";
 import { ProbeTargets } from "./ProbeTargets";
+import { WebAccess } from "./WebAccess";
 import { Components } from "./Components";
 import { Nodes } from "./Nodes";
 import "./style.css";
@@ -990,6 +991,7 @@ function App() {
                   </button>
                 </form>
               </section>
+              <WebAccess access={s.WebAccess} host={c.Host} reload={reload} />
               <Components />
               <section>
                 <header>
