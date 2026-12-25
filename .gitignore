@@ -1,0 +1,11 @@
+.local/
+.env
+data/
+/core/
+web/node_modules/
+web/dist/
+.DS_Store
+/cn-link
+*.db
+*.db-*
+__pycache__/

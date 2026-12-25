@@ -1,0 +1,45 @@
+services:
+  cn-link:
+    build: .
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    environment:
+      WG_HOST: ${WG_HOST:-}
+      WG_PORT: ${WG_PORT:-51820}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "0"
+      net.ipv4.conf.default.rp_filter: "0"
+      net.ipv6.conf.all.forwarding: "0"
+    ports:
+      - "${WG_BIND:-0.0.0.0}:${WG_PORT:-51820}:51820/udp"
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    volumes:
+      - state:/srv/data
+      - core:/srv/core
+      - ./.local/updates/${COMPOSE_PROJECT_NAME}/requests:/updates/requests
+      - ./.local/updates/${COMPOSE_PROJECT_NAME}/status:/updates/status:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  mihomo:
+    image: metacubex/mihomo:${MIHOMO_VERSION:-v1.19.36}
+    restart: unless-stopped
+    network_mode: service:cn-link
+    depends_on:
+      cn-link:
+        condition: service_healthy
+        restart: true
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    command: ["-d", "/etc/mihomo", "-f", "/bootstrap/config.yaml"]
+    volumes:
+      - core:/bootstrap:ro
+    logging:
+      driver: none
+volumes:
+  state:
+  core:

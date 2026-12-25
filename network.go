@@ -1,0 +1,273 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+)
+
+func command(input, name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = strings.NewReader(input)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w %s", name, err, out)
+	}
+	return nil
+}
+func ip(args ...string) error { return command("", "ip", args...) }
+func nft(script string) error { return command(script+"\n", "nft", "-f", "-") }
+
+// This table lives in the container namespace. Install it as one transaction,
+// before bringing up WireGuard. Membership expires even if the manager dies.
+const firewall = `
+add table inet cnlink
+delete table inet cnlink
+table inet cnlink {
+ set open_if { type ifname; flags timeout; }
+ set permitted { type mark; flags timeout; }
+ set private4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }
+ chain input {
+  type filter hook input priority -10; policy accept;
+  iifname "wg0" drop
+ }
+ chain forward {
+  type filter hook forward priority -10; policy drop;
+  meta nfproto ipv6 drop
+  iifname "wg0" oifname "cn-tun" iifname @open_if ip daddr 198.18.0.2 meta l4proto { udp, tcp } th dport 53 accept
+  iifname "wg0" ip daddr @private4 drop
+  iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto { tcp, udp } accept
+  iifname "cn-tun" oifname "wg0" oifname @open_if accept
+ }
+ chain output {
+  type filter hook output priority -10; policy accept;
+  meta mark { 7101, 7102 } ip daddr @private4 drop
+  meta mark { 7101, 7102 } meta nfproto ipv6 drop
+  meta mark 7102 meta mark != @permitted drop
+ }
+}
+`
+
+func gate(target string) error {
+	s := "flush set inet cnlink open_if\nflush set inet cnlink permitted\n"
+	if target != "" && target != reject {
+		s += "add element inet cnlink open_if { \"wg0\" timeout 15s }\n"
+		if target == direct {
+			s += "add element inet cnlink permitted { 7102 timeout 15s }\n"
+		}
+	}
+	return nft(s)
+}
+func routes() error {
+	if _, err := net.InterfaceByName("cn-tun"); err != nil {
+		return err
+	}
+	return ip("-4", "route", "replace", "default", "dev", "cn-tun", "table", "177")
+}
+func initNetwork() error {
+	if err := nft(firewall); err != nil {
+		return err
+	}
+	if _, err := net.InterfaceByName("wg0"); err != nil {
+		if err = ip("link", "add", "wg0", "type", "wireguard"); err != nil {
+			return err
+		}
+	}
+	if err := ip("link", "set", "wg0", "mtu", "1380", "up"); err != nil {
+		return err
+	}
+	for _, priority := range []string{"177", "178"} {
+		_ = ip("-4", "rule", "del", "pref", priority)
+	}
+	if err := ip("-4", "rule", "add", "iif", "wg0", "pref", "178", "prohibit"); err != nil {
+		return err
+	}
+	return ip("-4", "rule", "add", "iif", "wg0", "pref", "177", "lookup", "177")
+}
+func addr(subnet string, suffix int) string {
+	return subnet[:strings.LastIndex(subnet, ".")+1] + strconv.Itoa(suffix)
+}
+func validateSettings(s Settings) error {
+	if s.Host != "" && (strings.ContainsAny(s.Host, "\r\n/: \t#") || len(s.Host) > 253) {
+		return errors.New("请填写公网 IPv4 或域名，不含协议或端口")
+	}
+	prefix, err := netip.ParsePrefix(s.Subnet)
+	if err != nil || !prefix.Addr().Is4() || !prefix.Addr().IsPrivate() || prefix.Bits() != 24 || prefix.Masked() != prefix {
+		return errors.New("隧道网段需为私有 IPv4 /24 网络，例如 10.77.0.0/24")
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return errors.New("UDP 端口应为 1–65535")
+	}
+	if s.Interval < 10 || s.Interval > 3600 {
+		return errors.New("检测间隔应为 10–3600 秒")
+	}
+	if len(s.Probes) == 0 {
+		return errors.New("请至少保留一个 HTTPS 检测网址")
+	}
+	for i, target := range s.Probes {
+		if _, err := publicURL(target); err != nil {
+			return fmt.Errorf("第 %d 个检测目标需为公网 HTTPS 地址", i+1)
+		}
+	}
+	return nil
+}
+func syncDevice(c Config) error {
+	cl, err := wgctrl.New()
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	dev, err := cl.Device("wg0")
+	if err != nil {
+		return err
+	}
+	iface, err := net.InterfaceByName("wg0")
+	if err != nil {
+		return err
+	}
+	current, err := iface.Addrs()
+	if err != nil {
+		return err
+	}
+	want := addr(c.Settings.Subnet, 1) + "/24"
+	for _, a := range current {
+		if a.String() == want || !strings.Contains(a.String(), ".") {
+			continue
+		}
+		if err = ip("-4", "addr", "del", a.String(), "dev", "wg0"); err != nil {
+			return err
+		}
+	}
+	if !slices.ContainsFunc(current, func(a net.Addr) bool { return a.String() == want }) {
+		if err = ip("-4", "addr", "add", want, "dev", "wg0"); err != nil {
+			return err
+		}
+	}
+	k, err := wgtypes.ParseKey(c.ServerKey)
+	if err != nil {
+		return err
+	}
+	port := 51820
+	cfg := wgtypes.Config{PrivateKey: &k, ListenPort: &port}
+	desired := map[wgtypes.Key]string{}
+	for _, p := range c.Peers {
+		if !p.Enabled {
+			continue
+		}
+		pk, err := wgtypes.ParseKey(p.Key)
+		if err != nil {
+			return err
+		}
+		desired[pk.PublicKey()] = addr(c.Settings.Subnet, p.Address)
+	}
+	for _, p := range dev.Peers {
+		if _, ok := desired[p.PublicKey]; !ok {
+			cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+		}
+	}
+	for pub, a := range desired {
+		_, n, _ := net.ParseCIDR(a + "/32")
+		cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: []net.IPNet{*n}})
+	}
+	if err = cl.ConfigureDevice("wg0", cfg); err != nil {
+		return err
+	}
+	after, err := cl.Device("wg0")
+	if err != nil {
+		return err
+	}
+	if after.PublicKey != k.PublicKey() || after.ListenPort != port || len(after.Peers) != len(desired) {
+		return errors.New("WireGuard 状态不一致")
+	}
+	for _, p := range after.Peers {
+		if len(p.AllowedIPs) != 1 || p.AllowedIPs[0].String() != desired[p.PublicKey]+"/32" {
+			return errors.New("客户端地址未生效")
+		}
+	}
+	return nil
+}
+func exportPeer(c Config, p Peer) (string, error) {
+	if c.Settings.Host == "" {
+		return "", errors.New("请先在 VPN 页面设置 VPS 公网地址")
+	}
+	k, err := wgtypes.ParseKey(c.ServerKey)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(`[Interface]
+PrivateKey = %s
+Address = %s/32
+DNS = 198.18.0.2
+MTU = 1380
+
+[Peer]
+PublicKey = %s
+Endpoint = %s:%d
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+`, p.Key, addr(c.Settings.Subnet, p.Address), k.PublicKey(), c.Settings.Host, c.Settings.Port), nil
+}
+
+type PeerView struct {
+	ID, Name, IP      string
+	Enabled           bool
+	Handshake, RX, TX int64
+}
+
+func peers(c Config) ([]PeerView, bool) {
+	stats := map[string]wgtypes.Peer{}
+	ok := false
+	if cl, err := wgctrl.New(); err == nil {
+		defer cl.Close()
+		if dev, err := cl.Device("wg0"); err == nil {
+			ok = dev.ListenPort == 51820
+			for _, p := range dev.Peers {
+				stats[p.PublicKey.String()] = p
+			}
+		}
+	}
+	out := []PeerView{}
+	for _, p := range c.Peers {
+		k, _ := wgtypes.ParseKey(p.Key)
+		s := stats[k.PublicKey().String()]
+		out = append(out, PeerView{p.ID, p.Name, addr(c.Settings.Subnet, p.Address), p.Enabled, max(0, s.LastHandshakeTime.Unix()), s.ReceiveBytes, s.TransmitBytes})
+	}
+	return out, ok
+}
+
+func checkSubnet(subnet string) error {
+	prefix, err := netip.ParsePrefix(subnet)
+	if err != nil {
+		return err
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return err
+	}
+	for _, i := range ifaces {
+		if i.Name == "wg0" {
+			continue
+		}
+		as, err := i.Addrs()
+		if err != nil {
+			return err
+		}
+		for _, a := range as {
+			if p, e := netip.ParsePrefix(a.String()); e == nil && prefix.Overlaps(p) {
+				return errors.New("隧道网段与容器网络重叠")
+			}
+		}
+	}
+	return nil
+}

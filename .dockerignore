@@ -1,0 +1,12 @@
+.git
+.local
+.env*
+data
+web/node_modules
+web/dist
+docs
+*.db
+*.db-*
+core
+!docs/licenses/
+vendor
