@@ -4,7 +4,7 @@
 
 例如，你住在海外，家里的电视和机顶盒要通过同一个国内节点联网。路由器能导入 WireGuard 配置，却不能直接导入 Clash 订阅。这时可以在一台 Linux VPS 上部署 CN-Link，把订阅交给它管理，再把它生成的 WireGuard 配置导入路由器。以后换节点、更新订阅或切换备用线路，都可以在网页完成。
 
-[一键安装](#一键安装) · [首次使用](#首次使用) · [图文教程](docs/user-guide.md) · [排查问题](docs/troubleshooting.md) · [下载版本](https://github.com/Cian-Jiang/cn-link/releases/latest)
+[一键安装](#一键安装) · [防火墙](#vps-防火墙) · [首次使用](#首次使用) · [图文教程](docs/user-guide.md) · [排查问题](docs/troubleshooting.md) · [下载版本](https://github.com/Cian-Jiang/cn-link/releases/latest)
 
 ```text
 家庭设备 → 华硕路由器 → WireGuard 隧道 → VPS 上的 Mihomo → 当前回国节点 → 互联网
@@ -47,6 +47,19 @@ curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/instal
 | 管理端口 | 默认 `8080/TCP`，只监听 VPS 本机。**无需向公网开放管理端口。** |
 | 管理员密码 | 输入 10–72 字节的密码，或回车自动生成。请保存首次显示的密码。 |
 | 网页组件更新助手 | 支持 systemd 和 Python 3.9+ 的主机会询问是否启用。选 y 可从后台更新容器。选 N 也可以正常使用网关。 |
+
+## VPS 防火墙
+
+**默认只需额外开放 51820/UDP，保留已有 SSH 管理入口。** 请同时核对云平台的安全组和 VPS 系统防火墙。安装器不会替你修改安全组。
+
+| 入站端口 | 是否开放 |
+| --- | --- |
+| `51820/UDP` | 放行给 WireGuard 客户端。改过 `WG_PORT` 就放行实际端口。家庭公网 IP 固定时可在云安全组限定来源。 |
+| `22/TCP` 或实际 SSH 端口 | 保留给管理电脑，用于登录和转发后台。 |
+| `8080`、`18080`、`7890`、`9090`、`53` | 不为 CN-Link 向公网开放。 |
+| `443/TCP`、`80/TCP` | SSH 方式无需开放。只有另配公网 HTTPS 反向代理时才按需开放。 |
+
+例如已启用 UFW 的主机可运行 `sudo ufw allow 51820/udp`。Docker 映射可能绕过 UFW，来源限制请在云安全组落实。完整操作见[安全组、UFW、firewalld 和握手验证](docs/deployment.md#vps-防火墙和云安全组)。
 
 ## 首次使用
 

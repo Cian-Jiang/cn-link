@@ -12,7 +12,7 @@
 curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/install.sh | sudo bash
 ```
 
-使用 root 登录时去掉 sudo。也可以先下载并检查脚本再运行。初次安装到 `/opt/cn-link`，默认 UDP 51820、管理端口 8080。密码留空时自动生成。安装器支持的服务器可选择启用网页更新助手，默认不开启内核升级。随后按下方“管理入口”操作。
+使用 root 登录时去掉 sudo。也可以先下载并检查脚本再运行。初次安装到 `/opt/cn-link`，默认 UDP 51820、管理端口 8080。密码留空时自动生成。安装器支持的服务器可选择启用网页更新助手，默认不开启内核升级。随后检查[防火墙和云安全组](#vps-防火墙和云安全组)，再按[管理入口](#管理入口)登录。
 
 无人值守部署时，在 root 的 Shell 中执行以下示例。可预设 `ADMIN_PASSWORD`。省略时自动生成，非交互模式只写入只有 root 能读取的 `/opt/cn-link/.env`。请勿把密码写进公开脚本。
 
@@ -56,7 +56,62 @@ docker compose logs --tail 30 cn-link
 
 按需放行 VPS 防火墙及云平台的 WireGuard UDP 端口。不要对公网发布 8080、7890 或 9090。健康检查只表示后台可以响应，实际代理状态请看概览。启动期间会短暂显示未就绪。
 
-### 管理入口
+## VPS 防火墙和云安全组
+
+使用默认配置和 SSH 管理时，**保留现有 SSH 入口，另外放行 51820/UDP 即可**。安装器不会修改云安全组或替你添加 UFW、firewalld 放行规则。若选择安装 Docker，Docker 会自行管理容器端口映射和转发规则。
+
+### 第一步，在云平台控制台添加入站规则
+
+找到绑定该 VPS 公网网卡的安全组、云防火墙或网络防火墙。选入站方向，协议选 UDP，目标端口填 `51820`，源端口保持任意。如果安装时指定了其他 `WG_PORT`，将下面所有示例中的 51820 换成实际对外端口。不要把 UDP 误选成 TCP。
+
+| 目标端口 | 来源和用途 |
+| --- | --- |
+| 51820/UDP | 家庭路由器连接 WireGuard。固定家庭公网 IPv4 可只允许该地址加 `/32`。家庭公网 IP 动态变化或手机需要漫游时，可允许 `0.0.0.0/0` 访问这一个 UDP 端口，接入仍需要有效客户端密钥。 |
+| 现有 SSH 端口，通常为 22/TCP | 保留实际 SSH 端口，尽量限管理来源。若 SSH 已改成 2222，只放行 2222/TCP，转发命令加 `-p 2222`。 |
+| 443/TCP、80/TCP | 默认都不需要新增入站规则。只有另配公网 HTTPS 反向代理时才按需开放 443。80 仅在证书验证或 HTTP 跳转需要时开放。 |
+| 8080/TCP、18080/TCP | 不对公网开放。8080 是 VPS 回环地址上的管理服务，18080 是自己电脑上的 SSH 转发端口。 |
+| 7890、9090、53 | 不为本项目开公网入站。代理、控制接口和隧道 DNS 都在网关内部使用。 |
+
+家庭路由器主动连出，家里一般不需要做入站端口转发。若 VPS 在服务商 NAT 后面，还要确认提供商把外部 UDP 端口映射到 VPS 对应端口。后台导出的公网端口应填写客户端实际访问的外部端口。
+
+### 第二步，检查 VPS 内已有防火墙
+
+仅按主机正在使用的工具操作。保留当前 SSH 会话，先确认另一条 SSH 连接能用。无需为了安装 CN-Link 同时启用两种防火墙，也不要清空已有规则。
+
+**Ubuntu / Debian 使用 UFW 时**，先查看状态。若已启用，允许 WireGuard 的 UDP 流量。
+
+```sh
+sudo ufw status verbose
+sudo ufw allow 51820/udp
+sudo ufw status numbered
+```
+
+**使用 firewalld 时**，先确认公网网卡所在区域。示例假定是 public，若结果不同，请替换区域名。实时和永久规则各添加一次。
+
+```sh
+sudo firewall-cmd --get-active-zones
+sudo firewall-cmd --zone=public --add-port=51820/udp
+sudo firewall-cmd --permanent --zone=public --add-port=51820/udp
+sudo firewall-cmd --zone=public --query-port=51820/udp
+```
+
+**Docker 的端口映射可能绕过 UFW 的入站规则。** 要按家庭 IP 限制来源，优先在云安全组落实，并检查有没有更宽的放行规则。不要将管理端口绑定为 `0.0.0.0`。自定义 nftables 或 Docker 转发规则的主机还要检查容器转发链。参见 [Docker 防火墙说明](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)、[Ubuntu UFW 指南](https://documentation.ubuntu.com/server/how-to/security/firewalls/)和 [firewalld 开放端口](https://firewalld.org/documentation/howto/open-a-port-or-service.html)。
+
+### 第三步，检查出站和实际握手
+
+普通允许出站的 VPS 不必另加规则。若限制出站，需允许 DNS 查询、下载镜像和订阅所需的 HTTPS、软件源访问，以及 VPS 到代理节点实际使用的 TCP 或 UDP 端口。节点端口由订阅决定，不能假定全部使用 443。允许相应返回流量。
+
+在安装目录核对实际映射。默认结果应分别包含 `0.0.0.0:51820` 和 `127.0.0.1:8080`。
+
+```sh
+cd /opt/cn-link
+sudo docker compose port --protocol udp cn-link 51820
+sudo docker compose port cn-link 8080
+```
+
+命令中的 51820 和 8080 是**容器内端口**，即使自定义宿主机端口，这两条查询命令也保持不变。用手机蜂窝网络或家庭路由器连接 WireGuard，发起访问后查看后台最近握手和收发字节。TCP 端口检测网站不能证明 WireGuard UDP 可用。有握手但无法访问时，先核对候选和出口，再排查 NAT、DNS 和路由。
+
+## 管理入口
 
 第一次可从自己的电脑通过 SSH 访问。将下面的占位地址换成真实 VPS，浏览器打开 [本机入口](http://127.0.0.1:18080)。
 
