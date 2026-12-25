@@ -5,6 +5,7 @@ export type Settings = {
   Port: number;
   Interval: number;
   AllowDirect: boolean;
+  AllowICMP: boolean;
 };
 export type Peer = {
   Name: string;
@@ -53,9 +54,12 @@ export type WebSettings = {
   Available: boolean;
   Busy: boolean;
   Changing: boolean;
-  Plan: { IP: string; Port: number; Fingerprint: string } | null;
+  Plan: { IP: string; Port: number; Fingerprint: string; Renew?: boolean } | null;
   Message: string;
   Failed: boolean;
+  CertExpires: number;
+  CertFingerprint: string;
+  AutoRenew: boolean;
 };
 export type State = {
   WebAccess: WebSettings;
@@ -91,8 +95,18 @@ export async function request(op: string, data?: unknown) {
     throw Error("请重新登录");
   }
   if (res.status === 413) throw Error("上传内容超过服务器允许的大小");
-  const result = await res.json();
-  if (!res.ok) throw Error(result.Error || "请求失败");
+  const text = await res.text();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let result: any = {};
+  if (text) {
+    try {
+      result = JSON.parse(text);
+    } catch {
+      if (!res.ok) throw Error("请求失败（HTTP " + res.status + "）");
+      throw Error("服务器返回了无效响应");
+    }
+  }
+  if (!res.ok) throw Error(result.Error || "请求失败（HTTP " + res.status + "）");
   return result;
 }
 export function bytes(v: number) {

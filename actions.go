@@ -105,7 +105,7 @@ func (g *gateway) change(op string, a Action) error {
 				return err
 			}
 			g.revision++
-			if g.running && !stale(g.lastResult, c.Settings.Interval) {
+			if g.running && !stale(g.lastResult, c) {
 				if err := g.apply(g.batchTarget(false)); err != nil {
 					g.offline(err)
 					return err
@@ -155,6 +155,7 @@ func (g *gateway) change(op string, a Action) error {
 			}
 			c.Settings.Interval = a.Settings.Interval
 			c.Settings.AllowDirect = a.Settings.AllowDirect
+			c.Settings.AllowICMP = a.Settings.AllowICMP
 		}
 		if err := validateSettings(c.Settings); err != nil {
 			return err
@@ -167,6 +168,18 @@ func (g *gateway) change(op string, a Action) error {
 				g.wgOK = false
 				g.offline(err)
 				return errors.New("应用网段失败")
+			}
+		}
+		if c.Settings.AllowICMP != g.cfg.Settings.AllowICMP && g.wgOK {
+			if err := applyFirewall(c.Settings.AllowICMP); err != nil {
+				g.wgOK = false
+				g.offline(err)
+				return errors.New("应用 ICMP 防火墙规则失败")
+			}
+			if err := gate(g.active); err != nil {
+				g.wgOK = false
+				g.offline(err)
+				return errors.New("恢复转发规则失败")
 			}
 		}
 		if c.Settings.AllowDirect != g.cfg.Settings.AllowDirect || !slices.Equal(c.Settings.Probes, g.cfg.Settings.Probes) {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -24,12 +25,24 @@ import (
 //go:embed web/dist
 var assets embed.FS
 
+type attemptBucket struct {
+	count  int
+	window time.Time
+}
+
 type server struct {
 	g        *gateway
 	auth     sync.Mutex
 	sessions map[string]time.Time
-	attempts int
-	window   time.Time
+	attempts map[string]attemptBucket
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func (s *server) valid(r *http.Request) bool {
@@ -39,22 +52,31 @@ func (s *server) valid(r *http.Request) bool {
 	return err == nil && time.Now().Before(s.sessions[cookie.Value])
 }
 func (s *server) account(w http.ResponseWriter, r *http.Request, op string, a Action) error {
-	s.auth.Lock()
-	defer s.auth.Unlock()
+	secure := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
 	if op == "logout" {
-		http.SetCookie(w, &http.Cookie{Name: "cnlink", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
+		s.auth.Lock()
+		defer s.auth.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "cnlink", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure})
 		if c, err := r.Cookie("cnlink"); err == nil {
 			delete(s.sessions, c.Value)
 		}
 		return nil
 	}
-	if time.Since(s.window) > time.Minute {
-		s.attempts = 0
-		s.window = time.Now()
+	ip := clientIP(r)
+	s.auth.Lock()
+	if s.attempts == nil {
+		s.attempts = map[string]attemptBucket{}
 	}
-	if s.attempts >= 10 {
+	b := s.attempts[ip]
+	if time.Since(b.window) > time.Minute {
+		b = attemptBucket{window: time.Now()}
+	}
+	if b.count >= 10 {
+		s.auth.Unlock()
 		return errors.New("尝试过多，请稍后重试")
 	}
+	s.auth.Unlock()
+
 	g := s.g
 	g.mu.Lock()
 	hash := g.cfg.Password
@@ -64,10 +86,25 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, op string, a Ac
 		password = a.Old
 	}
 	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil {
-		s.attempts++
+		s.auth.Lock()
+		if len(s.attempts) >= 4096 {
+			for k, v := range s.attempts {
+				if time.Since(v.window) > time.Minute {
+					delete(s.attempts, k)
+				}
+			}
+		}
+		cur := s.attempts[ip]
+		if time.Since(cur.window) > time.Minute {
+			cur = attemptBucket{window: time.Now()}
+		}
+		cur.count++
+		if len(s.attempts) < 4096 || cur.count > 1 {
+			s.attempts[ip] = cur
+		}
+		s.auth.Unlock()
 		return errors.New("管理员密码不正确")
 	}
-	s.attempts = 0
 	if op == "password" {
 		if len(a.Password) < 10 || len(a.Password) > 72 {
 			return errors.New("新密码需为 10–72 字节")
@@ -77,12 +114,18 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, op string, a Ac
 			return err
 		}
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		c := g.cfg.clone()
 		c.Password = newHash
-		if err = g.save(c); err != nil {
+		err = g.save(c)
+		g.mu.Unlock()
+		if err != nil {
 			return err
 		}
+	}
+	s.auth.Lock()
+	defer s.auth.Unlock()
+	delete(s.attempts, ip)
+	if op == "password" {
 		clear(s.sessions)
 	}
 	for k, t := range s.sessions {
@@ -92,7 +135,7 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, op string, a Ac
 	}
 	id := token(32)
 	s.sessions[id] = time.Now().Add(12 * time.Hour)
-	http.SetCookie(w, &http.Cookie{Name: "cnlink", Value: id, Path: "/", MaxAge: 43200, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
+	http.SetCookie(w, &http.Cookie{Name: "cnlink", Value: id, Path: "/", MaxAge: 43200, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure})
 	return nil
 }
 
@@ -179,19 +222,28 @@ func (g *gateway) exitIP() (string, error) {
 		return "", errors.New("当前出口已阻断")
 	}
 	proxy, _ := url.Parse("http://127.0.0.1:7890")
-	client := http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
-	resp, err := client.Get("https://api.ipify.org")
-	if err != nil {
-		return "", errors.New("出口检测失败")
+	client := http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
+	endpoints := []string{"https://4.ipw.cn", "https://api-ipv4.ip.sb/ip", "https://api.ipify.org"}
+	var ip netip.Addr
+	found := false
+	for _, endpoint := range endpoints {
+		resp, err := client.Get(endpoint)
+		if err != nil {
+			continue
+		}
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 80))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		if parsed, parseErr := netip.ParseAddr(strings.TrimSpace(string(b))); parseErr == nil {
+			ip = parsed
+			found = true
+			break
+		}
 	}
-	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 80))
-	if err != nil {
-		return "", errors.New("出口查询失败")
-	}
-	ip, err := netip.ParseAddr(strings.TrimSpace(string(b)))
-	if err != nil {
-		return "", errors.New("出口响应无效")
+	if !found {
+		return "", errors.New("出口检测失败，请稍后重试")
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -261,6 +313,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != "POST" || r.Header.Get("X-CN-Link") != "1" || (op != "upload" && r.Header.Get("Content-Type") != "application/json") {
 		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(object{"Error": "请求被拒绝"})
 		return
 	}
 	if op != "login" && op != "logout" && op != "components" && op != "config" {
@@ -274,6 +327,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	if op != "upload" {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&a); err != nil {
 			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(object{"Error": "请求格式无效，请检查填写内容"})
 			return
 		}
 	}
@@ -286,7 +340,9 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 			confirmPublicLogin()
 		}
 	case "web-prepare", "web-apply":
-		err = requestWebAccess(op, a.Settings)
+		err = requestWebAccess(op, a.ID, a.Settings)
+	case "web-autorenew":
+		err = requestWebAutoRenew(a.ID == "on")
 	case "upload":
 		err = s.upload(w, r)
 	case "feed":
@@ -317,7 +373,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(object{"Value": value})
 }
 func handler(g *gateway) http.Handler {
-	s := &server{g: g, sessions: map[string]time.Time{}}
+	s := &server{g: g, sessions: map[string]time.Time{}, attempts: map[string]attemptBucket{}}
 	content, _ := fs.Sub(assets, "web/dist")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", s.api)

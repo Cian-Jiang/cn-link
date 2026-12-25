@@ -106,7 +106,7 @@ func fetchSubscription(ctx context.Context, raw string, limit int) ([]byte, http
 	return b, resp.Header, nil
 }
 
-func readFeed(f Feed, content []byte) (Feed, error) {
+func readFeed(f Feed, content []byte) (Feed, int, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var headers http.Header
@@ -114,12 +114,12 @@ func readFeed(f Feed, content []byte) (Feed, error) {
 		var err error
 		content, headers, err = fetchSubscription(ctx, f.URL, feedLimit)
 		if err != nil {
-			return f, err
+			return f, 0, 0, err
 		}
 	}
-	nodes, err := parseNodes(ctx, f.ID, content)
+	nodes, skipped, renamed, err := parseNodesDetailed(ctx, f.ID, content)
 	if err != nil {
-		return f, err
+		return f, 0, 0, err
 	}
 	f.Nodes = nodes
 	f.Error = ""
@@ -138,7 +138,7 @@ func readFeed(f Feed, content []byte) (Feed, error) {
 	if total, ok := usage["total"]; ok && total > 0 {
 		f.Remaining = max(0, total-usage["upload"]-usage["download"])
 	}
-	return f, nil
+	return f, skipped, renamed, nil
 }
 
 // Only read proxy data. Never execute a remote config, its scripts or file paths.
@@ -176,17 +176,26 @@ func decodeSubscription(b []byte) (subscription, error) {
 }
 
 func parseNodes(ctx context.Context, feed string, b []byte) ([]Node, error) {
+	nodes, _, _, err := parseNodesDetailed(ctx, feed, b)
+	return nodes, err
+}
+
+func parseNodesDetailed(ctx context.Context, feed string, b []byte) ([]Node, int, int, error) {
 	doc, err := decodeSubscription(b)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
-	if len(doc.Proxies) > 0 {
-		return importNodes(feed, doc.Proxies)
-	}
-	// Some Clash profiles contain only references. Follow one level of public
-	// HTTPS providers using the same network restrictions and total byte budget.
-	remaining := feedLimit - len(b)
 	var all []Node
+	var totalSkipped, totalRenamed int
+	if len(doc.Proxies) > 0 {
+		nodes, skipped, renamed := importNodes(feed, doc.Proxies)
+		all = append(all, nodes...)
+		totalSkipped += skipped
+		totalRenamed += renamed
+	}
+	// Merge direct proxies and one level of public HTTPS/inline proxy-providers
+	// using the same network restrictions and total byte budget.
+	remaining := feedLimit - len(b)
 	for _, name := range slices.Sorted(maps.Keys(doc.Providers)) {
 		provider := doc.Providers[name]
 		raw := provider.Payload
@@ -195,59 +204,77 @@ func parseNodes(ctx context.Context, feed string, b []byte) ([]Node, error) {
 		case "http":
 			data, _, err := fetchSubscription(ctx, provider.URL, remaining)
 			if err != nil {
-				return nil, fmt.Errorf("代理集合下载失败，%w", err)
+				return nil, 0, 0, fmt.Errorf("代理集合下载失败，%w", err)
 			}
 			remaining -= len(data)
 			child, err := decodeSubscription(data)
 			if err != nil {
-				return nil, fmt.Errorf("代理集合读取失败，%w", err)
+				return nil, 0, 0, fmt.Errorf("代理集合读取失败，%w", err)
 			}
 			if len(child.Proxies) == 0 {
-				return nil, errors.New("不支持多层代理集合，请直接使用节点订阅地址")
+				return nil, 0, 0, errors.New("不支持多层代理集合，请直接使用节点订阅地址")
 			}
 			raw = child.Proxies
 		default:
-			return nil, errors.New("仅支持使用 HTTPS 的远程代理集合与内嵌代理集合，不能读取本地文件")
+			return nil, 0, 0, errors.New("仅支持使用 HTTPS 的远程代理集合与内嵌代理集合，不能读取本地文件")
 		}
-		nodes, err := importNodes(feed+"-"+urlSafeName(name), raw)
-		if err != nil {
-			return nil, err
-		}
+		nodes, skipped, renamed := importNodes(feed+"-"+urlSafeName(name), raw)
+		totalSkipped += skipped
+		totalRenamed += renamed
 		for i := range nodes {
 			nodes[i].Name = name + " · " + nodes[i].Name
 		}
 		all = append(all, nodes...)
 	}
-	return all, nil
+	if len(all) == 0 {
+		return nil, 0, 0, errors.New("没有支持的公网代理节点，原配置未变")
+	}
+	return all, totalSkipped, totalRenamed, nil
 }
 
-func importNodes(feed string, proxies []map[string]any) ([]Node, error) {
+func importNodes(feed string, proxies []map[string]any) ([]Node, int, int) {
 	seen := map[string]bool{}
 	var nodes []Node
+	var skipped, renamed int
 	for _, p := range proxies {
 		typ, _ := p["type"].(string)
 		if !slices.Contains([]string{"ss", "ssr", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "socks5", "http", "anytls", "snell"}, typ) {
+			skipped++
 			continue
 		}
 		name, _ := p["name"].(string)
 		name = strings.TrimSpace(name)
 		host, _ := p["server"].(string)
+		host = strings.TrimSpace(host)
 		if name == "" && host != "" {
 			name = fmt.Sprintf("%s:%v", host, p["port"])
 		}
+		// Skip info placeholders, private IPs, IPv6 literals, and malformed entries
+		// instead of rejecting an entire subscription.
 		if name == "" || host == "" || strings.ContainsAny(host, "/\\: \n\r\t@") || len(name) > 256 {
-			return nil, errors.New("节点名称或服务器地址无效")
-		}
-		if a, e := netip.ParseAddr(host); e == nil && !publicIP(a) {
-			return nil, errors.New("节点地址必须是公网地址")
-		}
-		if seen[name] {
-			return nil, errors.New("订阅内有重名节点，已保留原配置")
-		}
-		seen[name] = true
-		if plugin, _ := p["plugin"].(string); plugin != "" && !slices.Contains([]string{"obfs", "v2ray-plugin", "shadow-tls", "restls"}, plugin) {
+			skipped++
 			continue
 		}
+		if a, e := netip.ParseAddr(host); e == nil && !publicIP(a) {
+			skipped++
+			continue
+		}
+		if plugin, _ := p["plugin"].(string); plugin != "" && !slices.Contains([]string{"obfs", "v2ray-plugin", "shadow-tls", "restls"}, plugin) {
+			skipped++
+			continue
+		}
+		if seen[name] {
+			base := name
+			for n := 2; ; n++ {
+				candidate := fmt.Sprintf("%s #%d", base, n)
+				if !seen[candidate] {
+					name = candidate
+					renamed++
+					break
+				}
+			}
+		}
+		seen[name] = true
 		clean := object{}
 		for _, field := range strings.Fields("type server port ports uuid password username cipher alterId udp udp-over-tcp plugin plugin-opts network ws-opts grpc-opts http-opts h2-opts xhttp-opts reality-opts tls servername sni alpn client-fingerprint fingerprint skip-cert-verify flow encryption obfs obfs-password obfs-param protocol protocol-param up down auth-str auth token congestion-controller udp-relay-mode reduce-rtt fast-open version psk packet-encoding packet-addr xudp disable-sni") {
 			if v, ok := p[field]; ok {
@@ -263,10 +290,7 @@ func importNodes(feed string, proxies []map[string]any) ([]Node, error) {
 		clean["ip-version"] = "ipv4"
 		nodes = append(nodes, Node{id, name, clean})
 	}
-	if len(nodes) == 0 {
-		return nil, errors.New("没有支持的代理节点，原配置未变")
-	}
-	return nodes, nil
+	return nodes, skipped, renamed
 }
 func urlSafeName(name string) string { return fmt.Sprintf("%x", name) }
 
@@ -341,7 +365,7 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 	}
 	g.fetching[f.ID] = true
 	g.mu.Unlock()
-	updated, err := readFeed(f, content)
+	updated, skipped, renamed, err := readFeed(f, content)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.fetching, f.ID)
@@ -406,6 +430,17 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 	if f.local() {
 		action = "文件已导入"
 	}
-	g.event(fmt.Sprintf("%s · %s · %d 个节点", action, f.Name, len(updated.Nodes)))
+	var notes []string
+	if skipped > 0 {
+		notes = append(notes, fmt.Sprintf("跳过 %d 条无效或内网节点", skipped))
+	}
+	if renamed > 0 {
+		notes = append(notes, fmt.Sprintf("重名编号 %d 条", renamed))
+	}
+	summary := fmt.Sprintf("%s · %s · %d 个节点", action, f.Name, len(updated.Nodes))
+	if len(notes) > 0 {
+		summary += "（" + strings.Join(notes, "，") + "）"
+	}
+	g.event(summary)
 	return nil
 }

@@ -24,10 +24,10 @@ func defaultProbes() []string {
 }
 
 type Settings struct {
-	Host, Subnet   string
-	Probes         []string
-	Port, Interval int
-	AllowDirect    bool
+	Host, Subnet           string
+	Probes                 []string
+	Port, Interval         int
+	AllowDirect, AllowICMP bool
 }
 
 type Peer struct {
@@ -116,8 +116,8 @@ func openGateway(path string) (*gateway, error) {
 	err = db.QueryRow("SELECT data FROM config WHERE id=1").Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
 		password := os.Getenv("ADMIN_PASSWORD")
-		if len(password) < 10 {
-			return nil, errors.New("首次启动需设置 ADMIN_PASSWORD，至少 10 字节")
+		if len(password) < 10 || len(password) > 72 {
+			return nil, errors.New("首次启动需设置 ADMIN_PASSWORD，长度为 10–72 字节")
 		}
 		pass, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if err != nil {

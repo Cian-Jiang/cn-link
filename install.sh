@@ -31,15 +31,41 @@ ask() {
   fi
   [[ $reply == y || $reply == Y ]]
 }
+start_docker() {
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl enable --now docker
+  elif command -v service >/dev/null 2>&1; then
+    service docker start || true
+  fi
+}
+install_docker_official() {
+  local script
+  script=$(mktemp)
+  trap 'rm -f -- "$script"' RETURN
+  curl -fsSL https://get.docker.com -o "$script"
+  if [[ -n ${DOCKER_INSTALL_MIRROR:-} ]]; then
+    sh "$script" --mirror "$DOCKER_INSTALL_MIRROR"
+  else
+    sh "$script"
+  fi
+  start_docker
+}
 if ! docker compose version >/dev/null 2>&1; then
-  if ! command -v docker >/dev/null && command -v apt-get >/dev/null && ask "没有 Docker。通过系统 APT 安装 Docker 和 Compose？"; then
+  if command -v apt-get >/dev/null && ask "未检测到 Docker 或 Compose v2 插件。尝试自动安装？"; then
     apt-get update
     if apt-cache show docker-compose-v2 >/dev/null 2>&1; then
-      apt-get install -y docker.io docker-compose-v2
-    else
-      apt-get install -y docker.io docker-compose
+      if command -v docker >/dev/null; then
+        apt-get install -y docker-compose-v2
+      else
+        apt-get install -y docker.io docker-compose-v2
+      fi
+      start_docker
+    elif command -v curl >/dev/null && ask "系统 APT 源未提供 Compose v2。改用 Docker 官方脚本（get.docker.com）安装？"; then
+      install_docker_official
     fi
-    systemctl enable --now docker
+  elif ! command -v apt-get >/dev/null && command -v curl >/dev/null &&
+       ask "未检测到 Docker 或 Compose v2 插件。通过 Docker 官方脚本（get.docker.com）安装？"; then
+    install_docker_official
   fi
   docker compose version >/dev/null 2>&1 || die "需要 Docker Engine 和 Compose v2 插件。请按 https://docs.docker.com/engine/install/ 安装后重试。"
 fi
@@ -53,18 +79,39 @@ fi
 cd "$dir"
 tmp=$(mktemp -d "$dir/.install.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
+read_env_val() {
+  [[ -f .env ]] && sed -n "s/^$1=//p" .env | tail -n 1 || true
+}
+fw_env=${CN_LINK_FIREWALL-}
+if [[ -z ${CN_LINK_FIREWALL+x} ]]; then
+  saved_fw=$(read_env_val CN_LINK_FIREWALL)
+  fw_env=${saved_fw:-1}
+fi
+github_proxy=${GITHUB_PROXY-$(read_env_val GITHUB_PROXY)}
+github_proxy=${github_proxy%/}
+docker_mirror=${DOCKER_MIRROR-$(read_env_val DOCKER_MIRROR)}
+docker_mirror=${docker_mirror%/}
+ghcr_mirror=${GHCR_MIRROR-$(read_env_val GHCR_MIRROR)}
+ghcr_mirror=${ghcr_mirror%/}
+gh_url() {
+  if [[ -n $github_proxy ]]; then
+    printf '%s/%s\n' "$github_proxy" "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
 if [[ -n $source_dir ]]; then
   VERSION=dev
   sed 's|^    build: \.$|    image: cn-link-cn-link:latest|' "$source_dir/compose.yaml" > "$tmp/compose.yaml"
   cp "$source_dir/maintenance/"{updater.py,access.sh} "$tmp/"
 else
   if [[ $VERSION == latest ]]; then
-    url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/latest")
+    url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$(gh_url "$repo/latest")")
     VERSION=${url##*/}
   fi
   [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "发布版本异常。"
   base=$repo/download/$VERSION
-  download() { curl --retry 3 -fsSL "$base/$1" -o "$tmp/$1"; }
+  download() { curl --retry 3 -fsSL "$(gh_url "$base/$1")" -o "$tmp/$1"; }
   download compose.yaml
   download updater.py
   download access.sh
@@ -136,25 +183,62 @@ if $first_install; then
   # Compose double-quoted values expand dollar signs unless doubled.
   escaped=$(printf %s "$password" | sed 's/\\/\\\\/g;s/"/\\"/g;s/\$/$$/g')
   printf 'WG_HOST=%s\nWG_PORT=%s\nADMIN_PASSWORD="%s"\n' "$host" "$wg" "$escaped" > "$tmp/env"
-  if [[ ${CN_LINK_FIREWALL:-1} == 0 ]]; then echo CN_LINK_FIREWALL=0 >> "$tmp/env"; fi
+  if [[ $fw_env == 0 ]]; then echo CN_LINK_FIREWALL=0 >> "$tmp/env"; fi
 else
-  sed -e '/^WEB_MAPPING=/d' -e '/^WEB_PORT=/d' -e '/^WEB_PUBLIC_IP=/d' .env > "$tmp/env"
+  sed -e '/^WEB_MAPPING=/d' -e '/^WEB_PORT=/d' -e '/^WEB_PUBLIC_IP=/d' \
+      -e '/^GITHUB_PROXY=/d' -e '/^DOCKER_MIRROR=/d' -e '/^GHCR_MIRROR=/d' .env > "$tmp/env"
 fi
+if [[ -n $github_proxy ]]; then printf 'GITHUB_PROXY=%s\n' "$github_proxy" >> "$tmp/env"; fi
+if [[ -n $docker_mirror ]]; then printf 'DOCKER_MIRROR=%s\n' "$docker_mirror" >> "$tmp/env"; fi
+if [[ -n $ghcr_mirror ]]; then printf 'GHCR_MIRROR=%s\n' "$ghcr_mirror" >> "$tmp/env"; fi
 printf 'WEB_PORT=%s\nWEB_PUBLIC_IP=%s\n' "$web" "$public_ip" >> "$tmp/env"
 if [[ -n $public_ip ]]; then
   echo 'WEB_MAPPING=0.0.0.0:${WEB_PORT}:8443' >> "$tmp/env"
 fi
-unset WEB_MAPPING ADMIN_PASSWORD WG_HOST WG_PORT WG_BIND WEB_PORT WEB_PUBLIC_IP MIHOMO_VERSION COMPOSE_FILE
+unset WEB_MAPPING ADMIN_PASSWORD WG_HOST WG_PORT WG_BIND WEB_PORT WEB_PUBLIC_IP MIHOMO_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
 env_file="$tmp/env"
 dc() { docker compose --project-directory "$dir" --env-file "$env_file" -p cn-link -f "$1" "${@:2}"; }
 dc "$tmp/compose.yaml" config -q
-dc "$tmp/compose.yaml" pull mihomo
+mihomo_img=$(dc "$tmp/compose.yaml" config --images | grep -m1 '^metacubex/mihomo:' || true)
+mihomo_img=${mihomo_img:-metacubex/mihomo:v1.19.36}
+pull_mihomo() {
+  if [[ -n $docker_mirror ]]; then
+    if docker pull "$docker_mirror/$mihomo_img"; then
+      docker tag "$docker_mirror/$mihomo_img" "$mihomo_img"
+      return 0
+    fi
+  fi
+  dc "$tmp/compose.yaml" pull mihomo
+}
+if ! pull_mihomo; then
+  if [[ -z $source_dir ]]; then
+    echo "Mihomo 镜像仓库不可用，改从 GitHub Release 下载离线包。"
+    download "mihomo-$arch.tar.gz"
+    docker load -i "$tmp/mihomo-$arch.tar.gz"
+  fi
+  docker image inspect "$mihomo_img" >/dev/null 2>&1 || die "无法获取 Mihomo 镜像（$mihomo_img）。请检查网络或配置 DOCKER_MIRROR / GITHUB_PROXY。"
+fi
+local_rollback=false
 if [[ -n $source_dir ]]; then
+  if docker image inspect cn-link-cn-link:latest >/dev/null 2>&1; then
+    docker tag cn-link-cn-link:latest cn-link-cn-link:rollback
+    local_rollback=true
+  fi
   docker build -t cn-link-cn-link:latest "$source_dir"
-elif ! dc "$tmp/compose.yaml" pull cn-link; then
-  echo "镜像仓库不可用，改从 GitHub Release 下载相同版本。"
-  download "cn-link-$arch.tar.gz"
-  docker load -i "$tmp/cn-link-$arch.tar.gz"
+else
+  app_img="ghcr.io/cian-jiang/cn-link:$VERSION"
+  pulled_app=false
+  if [[ -n $ghcr_mirror ]] && docker pull "$ghcr_mirror/cian-jiang/cn-link:$VERSION"; then
+    docker tag "$ghcr_mirror/cian-jiang/cn-link:$VERSION" "$app_img"
+    pulled_app=true
+  elif dc "$tmp/compose.yaml" pull cn-link; then
+    pulled_app=true
+  fi
+  if ! $pulled_app; then
+    echo "镜像仓库不可用，改从 GitHub Release 下载相同版本。"
+    download "cn-link-$arch.tar.gz"
+    docker load -i "$tmp/cn-link-$arch.tar.gz"
+  fi
 fi
 mkdir -p maintenance
 if [[ -f compose.yaml ]]; then cp compose.yaml compose.previous.yaml; fi
@@ -172,16 +256,25 @@ start_gateway() {
   return 1
 }
 if ! start_gateway; then
-  if [[ -f $tmp/previous.env && -f compose.previous.yaml ]]; then
+  if ! $first_install && [[ -f $tmp/previous.env && -f compose.previous.yaml ]]; then
+    if $local_rollback; then
+      docker tag cn-link-cn-link:rollback cn-link-cn-link:latest || true
+    fi
     mv "$tmp/previous.env" .env
     cp compose.previous.yaml compose.yaml
     dc compose.yaml up -d --no-build --pull never --force-recreate || die "未能恢复原服务，请检查 docker compose ps。"
     die "网关启动失败，已恢复原配置并重新启动，请检查端口占用。"
   fi
+  if $first_install; then
+    dc compose.yaml logs --tail 20 cn-link >&2 || true
+    dc compose.yaml down --remove-orphans >/dev/null 2>&1 || true
+    rm -f compose.yaml .env
+    die "首次启动网关未就绪，已清理未完成的配置，请排查上方日志或端口占用后重试。"
+  fi
   die "网关未就绪，执行 cd $dir && docker compose logs --tail 30 cn-link 检查。"
 fi
 mv "$tmp/updater.py" "$tmp/access.sh" maintenance/
-if [[ ${CN_LINK_FIREWALL:-1} == 1 ]]; then
+if [[ $fw_env == 1 ]]; then
   if $first_install; then
     open_port "$wg" udp || echo "请手动核对主机防火墙 $wg/UDP。" >&2
   fi

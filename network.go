@@ -31,7 +31,12 @@ func nft(script string) error { return command(script+"\n", "nft", "-f", "-") }
 
 // This table lives in the container namespace. Install it as one transaction,
 // before bringing up WireGuard. Membership expires even if the manager dies.
-const firewall = `
+func firewall(allowICMP bool) string {
+	icmpForward := ""
+	if allowICMP {
+		icmpForward = "  iifname \"wg0\" oifname \"cn-tun\" iifname @open_if meta l4proto icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept\n"
+	}
+	return `
 add table inet cnlink
 delete table inet cnlink
 table inet cnlink {
@@ -40,6 +45,7 @@ table inet cnlink {
  set private4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }
  chain input {
   type filter hook input priority -10; policy accept;
+  iifname "wg0" meta l4proto icmp icmp type echo-request accept
   iifname "wg0" drop
  }
  chain forward {
@@ -48,7 +54,7 @@ table inet cnlink {
   iifname "wg0" oifname "cn-tun" iifname @open_if ip daddr 198.18.0.2 meta l4proto { udp, tcp } th dport 53 accept
   iifname "wg0" ip daddr @private4 drop
   iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto { tcp, udp } accept
-  iifname "cn-tun" oifname "wg0" oifname @open_if accept
+` + icmpForward + `  iifname "cn-tun" oifname "wg0" oifname @open_if accept
  }
  chain output {
   type filter hook output priority -10; policy accept;
@@ -58,6 +64,11 @@ table inet cnlink {
  }
 }
 `
+}
+
+func applyFirewall(allowICMP bool) error {
+	return nft(firewall(allowICMP))
+}
 
 func gate(target string) error {
 	s := "flush set inet cnlink open_if\nflush set inet cnlink permitted\n"
@@ -75,8 +86,8 @@ func routes() error {
 	}
 	return ip("-4", "route", "replace", "default", "dev", "cn-tun", "table", "177")
 }
-func initNetwork() error {
-	if err := nft(firewall); err != nil {
+func initNetwork(allowICMP bool) error {
+	if err := applyFirewall(allowICMP); err != nil {
 		return err
 	}
 	if _, err := net.InterfaceByName("wg0"); err != nil {

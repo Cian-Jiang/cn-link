@@ -1,9 +1,17 @@
-import { useState } from "react";
-import { Globe, ArrowUpRight, Settings2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Globe, ArrowUpRight, RefreshCw, Settings2 } from "lucide-react";
 import { request, type WebSettings } from "./api";
 
 function address(ip: string, port: number) {
   return ip ? `https://${ip}:${port}` : `http://127.0.0.1:${port}`;
+}
+
+function certDate(ts: number) {
+  return new Date(ts * 1000).toLocaleDateString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
 }
 
 export function WebAccess({
@@ -19,25 +27,64 @@ export function WebAccess({
   const [ip, setIP] = useState(a.IP || (/^[\d.]+$/.test(host) ? host : ""));
   const [port, setPort] = useState(String(a.Port));
   const [phase, setPhase] = useState<"edit" | "preview" | "apply">("edit");
+  const [renewMode, setRenewMode] = useState(false);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
+  useEffect(() => {
+    setPublicMode(!!a.IP);
+    setIP(a.IP || (/^[\d.]+$/.test(host) ? host : ""));
+    setPort(String(a.Port));
+    setPhase("edit");
+    setRenewMode(false);
+  }, [a.IP, a.Port, a.CertFingerprint]);
+  useEffect(() => {
+    if (phase === "apply" && !a.Busy && !a.Changing && !a.Plan) {
+      setPhase("edit");
+      setRenewMode(false);
+    }
+  }, [phase, a.Busy, a.Changing, a.Plan]);
   const target = publicMode ? ip.trim() : "";
   const changed = target !== a.IP || Number(port) !== a.Port;
-  const plan =
-    a.Plan?.IP === target && a.Plan.Port === Number(port) ? a.Plan : null;
+  const plan = renewMode
+    ? a.Plan?.Renew && a.Plan.IP === a.IP && a.Plan.Port === a.Port
+      ? a.Plan
+      : null
+    : a.Plan && !a.Plan.Renew && a.Plan.IP === target && a.Plan.Port === Number(port)
+      ? a.Plan
+      : null;
   const waiting = phase === "apply" && (!a.Failed || a.Busy);
   const locked = !a.Available || a.Busy || sending;
-  async function submit(apply: boolean) {
+  const daysLeft = a.CertExpires
+    ? Math.ceil((a.CertExpires - Date.now() / 1000) / 86400)
+    : 0;
+  async function submit(apply: boolean, renew = false) {
     setError("");
     setSending(true);
+    setRenewMode(renew);
     try {
       await request(apply ? "web-apply" : "web-prepare", {
-        Settings: { Host: target, Port: Number(port) },
+        ID: renew ? "renew" : "",
+        Settings: {
+          Host: renew ? a.IP : target,
+          Port: renew ? a.Port : Number(port),
+        },
       });
       setPhase(apply ? "apply" : "preview");
       await reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : "无法保存设置");
+    } finally {
+      setSending(false);
+    }
+  }
+  async function toggleAutoRenew(enabled: boolean) {
+    setError("");
+    setSending(true);
+    try {
+      await request("web-autorenew", { ID: enabled ? "on" : "off" });
+      await reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "无法更改自动续签设置");
     } finally {
       setSending(false);
     }
@@ -49,7 +96,41 @@ export function WebAccess({
         <Globe />
       </header>
       <p>当前入口 · {address(a.IP, a.Port)}</p>
-      {!a.Available && <p>请先启用新版宿主机助手，才能修改访问方式和端口。</p>}
+      {a.IP && a.CertExpires > 0 && (
+        <>
+          <p className={daysLeft <= 30 ? "bad" : ""}>
+            当前证书有效期至 {certDate(a.CertExpires)}（
+            {daysLeft > 0 ? `剩余约 ${daysLeft} 天` : "已过期"}）
+          </p>
+          <div className="tools">
+            <button
+              type="button"
+              disabled={locked || waiting}
+              onClick={() => void submit(false, true)}
+            >
+              <RefreshCw />
+              续签证书
+            </button>
+          </div>
+          <label className="choice">
+            <input
+              type="checkbox"
+              checked={a.AutoRenew}
+              disabled={locked}
+              onChange={(e) => void toggleAutoRenew(e.target.checked)}
+            />
+            <span>
+              到期前 30 天自动续签证书
+              <p>
+                开启后助手将在证书剩余不足 30
+                天时自动换新证书并重启后台。换证后 SHA-256
+                指纹会变化，下次访问需重新核对信任。
+              </p>
+            </span>
+          </label>
+        </>
+      )}
+      {!a.Available && <p>请先启用新版宿主机助手，才能修改访问方式、端口和续签证书。</p>}
       {a.Message && (
         <p role="status" className={a.Failed ? "bad" : ""}>
           {a.Message}
@@ -58,10 +139,11 @@ export function WebAccess({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void submit(false);
+          void submit(false, false);
         }}
         onChange={() => {
           setPhase("edit");
+          setRenewMode(false);
           setError("");
         }}
       >
@@ -98,6 +180,7 @@ export function WebAccess({
             required
             disabled={locked}
             type="number"
+            step={1}
             min={1}
             max={65535}
             value={port}
@@ -111,7 +194,13 @@ export function WebAccess({
         )}
         {phase !== "edit" && plan && (
           <div className="web-plan">
-            <b>{waiting ? "请在新入口重新登录" : "即将切换到"}</b>
+            <b>
+              {waiting
+                ? "请在新入口重新登录"
+                : plan.Renew
+                  ? "即将更换为新证书"
+                  : "即将切换到"}
+            </b>
             {plan.IP ? (
               <>
                 <p>
@@ -127,12 +216,12 @@ export function WebAccess({
                     address(plan.IP, plan.Port)
                   )}
                 </p>
-                <p>证书 SHA-256 指纹</p>
+                <p>{plan.Renew ? "新证书 SHA-256 指纹" : "证书 SHA-256 指纹"}</p>
                 <code>{plan.Fingerprint}</code>
                 <p>
-                  请先在云安全组放行 {plan.Port}
-                  /TCP。新入口就绪后，请核对指纹并在 3
-                  分钟内用原密码登录，否则自动恢复原入口。
+                  {plan.Renew
+                    ? "新证书启用后，请核对上方新指纹并在 3 分钟内重新登录，否则自动恢复旧证书。"
+                    : `请先在云安全组放行 ${plan.Port}/TCP。新入口就绪后，请核对指纹并在 3 分钟内用原密码登录，否则自动恢复原入口。`}
                 </p>
               </>
             ) : (
@@ -162,14 +251,17 @@ export function WebAccess({
               className="primary"
               disabled={locked}
               type="button"
-              onClick={() => void submit(true)}
+              onClick={() => void submit(true, !!plan.Renew)}
             >
-              确认切换
+              {plan.Renew ? "确认续签" : "确认切换"}
             </button>
             <button
               type="button"
               disabled={locked}
-              onClick={() => setPhase("edit")}
+              onClick={() => {
+                setPhase("edit");
+                setRenewMode(false);
+              }}
             >
               取消
             </button>

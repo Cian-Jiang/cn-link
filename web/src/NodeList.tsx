@@ -373,6 +373,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
           <input
             type="number"
             inputMode="numeric"
+            step={1}
             min="1"
             placeholder="延迟上限"
             aria-label="延迟上限"

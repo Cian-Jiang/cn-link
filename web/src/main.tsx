@@ -151,6 +151,7 @@ function Field({
       <input
         required={required}
         type={type}
+        step={type === "number" ? 1 : undefined}
         name={name}
         defaultValue={value}
         autoComplete={
@@ -656,8 +657,7 @@ function App() {
                               <>
                                 <h2>{ip}</h2>
                                 <p>
-                                  通过 api.ipify.org 查询 VPS
-                                  的代理出口。请从家中设备另行核对实际路径。
+                                  经当前代理出口查询到的公网 IP。请从家中设备另行核对实际路径。
                                 </p>
                               </>
                             ),
@@ -941,6 +941,7 @@ function App() {
                           Interval: Number(d.get("Interval")),
                           Probes: d.getAll("Probes"),
                           AllowDirect: d.get("policy") === "direct",
+                          AllowICMP: d.get("icmp") === "tunnel",
                         },
                       },
                       "故障策略已生效",
@@ -982,6 +983,37 @@ function App() {
                       临时使用 VPS 直连
                       <p>
                         目标网站将看到 VPS 的公网 IP。节点恢复后自动切回代理。
+                      </p>
+                    </span>
+                  </label>
+                  <h3>隧道 ICMP（ping）</h3>
+                  <label className="choice">
+                    <input
+                      name="icmp"
+                      value="gateway"
+                      type="radio"
+                      defaultChecked={!c.AllowICMP}
+                    />
+                    <span>
+                      仅允许 ping 隧道网关（默认）
+                      <p>
+                        允许客户端 ping 隧道网关测试 WireGuard
+                        连通性，不向代理隧道转发公网 ICMP。
+                      </p>
+                    </span>
+                  </label>
+                  <label className="choice">
+                    <input
+                      name="icmp"
+                      value="tunnel"
+                      type="radio"
+                      defaultChecked={c.AllowICMP}
+                    />
+                    <span>
+                      允许客户端经隧道发送 IPv4 ICMP
+                      <p>
+                        放行 ping 和路径 MTU 分片协商。多数代理协议不转发
+                        ICMP，ping 公网可能由本地内核回应，不代表回国节点可用。
                       </p>
                     </span>
                   </label>

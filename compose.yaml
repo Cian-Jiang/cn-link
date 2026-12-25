@@ -8,7 +8,7 @@ services:
       WEB_PORT: ${WEB_PORT:-8080}
       WG_HOST: ${WG_HOST:-}
       WG_PORT: ${WG_PORT:-51820}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     sysctls:
       net.ipv4.ip_forward: "1"
       net.ipv4.conf.all.rp_filter: "0"
@@ -21,8 +21,8 @@ services:
       - state:/srv/data
       - ./.local/https/${WEB_PUBLIC_IP:-off}:/run/cn-link-tls:ro
       - core:/srv/core
-      - ./.local/updates/${COMPOSE_PROJECT_NAME}/requests:/updates/requests
-      - ./.local/updates/${COMPOSE_PROJECT_NAME}/status:/updates/status:ro
+      - ./.local/updates/${COMPOSE_PROJECT_NAME:-cn-link}/requests:/updates/requests
+      - ./.local/updates/${COMPOSE_PROJECT_NAME:-cn-link}/status:/updates/status:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/ready"]
       interval: 5s

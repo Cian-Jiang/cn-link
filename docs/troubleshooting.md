@@ -14,6 +14,7 @@
 | 无 WireGuard 握手 | 检查公网地址、云防火墙、宿主机 UDP 映射和路由器配置。保存新端口后重新导出并导入。 |
 | 有握手却无法上网 | 先确认有健康出口，再检查 VPN Fusion 设备分配、NAT、网段冲突和隧道 DNS。 |
 | 停掉 VPS 后仍能上网 | 检查路由器 WAN 回落、IPv6 和 DNS。先暂停扩大接入范围，按[家庭侧检查步骤](user-guide.md)复测。 |
-| 改了 .env 密码却不能登录 | ADMIN_PASSWORD 只用于首次创建管理员，已有账号在网页设置中修改。 |
+| 改了 .env 密码却不能登录 | ADMIN_PASSWORD 只用于首次创建管理员，已有账号在网页设置中修改（初始化后可清空 .env 中的明文密码）。 |
+| 客户端 ping 公网不通或延迟异常 | 默认仅允许 ping 隧道网关（如 `10.77.0.1`）检查 WireGuard 连通性；主流代理协议不转发 ICMP，排查上网请打开网页或使用 `curl`。如需向隧道发送 IPv4 ICMP，可在“设置 → 隧道 ICMP”开启。 |
 
 如果后台未就绪，在项目目录运行 `docker compose ps` 和 `docker compose logs --tail 50 cn-link`，核对[运行条件](deployment.md)。分享排障信息前请遮住密码、订阅链接、节点凭据、配置文件、二维码和私钥。

@@ -6,7 +6,7 @@
 
 ## 一键部署预编译镜像
 
-在支持 WireGuard 和 `/dev/net/tun` 的 Linux VPS 上运行。需要 Bash、curl、Docker 和 Compose v2。没有 Docker 时，安装器可在有 APT 的交互式环境中询问是否安装。若系统仓库没有 Compose v2，请先按 [Docker 官方说明](https://docs.docker.com/engine/install/)安装。
+在支持 WireGuard 和 `/dev/net/tun` 的 Linux VPS 上运行。需要 Bash、curl、Docker 和 Compose v2。没有 Docker 或缺少 Compose v2 时，交互式安装器会优先尝试系统 APT 源中的 `docker-compose-v2`，若不可用或非 APT 系统，可按提示调用 Docker 官方安装脚本（`get.docker.com`，可配合 `DOCKER_INSTALL_MIRROR` 环境变量）。若无法拉取镜像，发布版安装器会自动从 GitHub Release 下载对应架构的 `cn-link` 与 `mihomo` 离线包，也支持通过 `DOCKER_MIRROR`、`GHCR_MIRROR`、`GITHUB_PROXY` 环境变量指定加速源。
 
 ```bash
 curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/install.sh | sudo bash
@@ -27,7 +27,7 @@ CN_LINK_NONINTERACTIVE=1 WG_HOST=vpn.example.com WG_PORT=51820 WEB_PORT=8080 bas
 
 ### 手动和离线安装
 
-从[同一发行版](https://github.com/Cian-Jiang/cn-link/releases)下载 `compose.yaml` 和对应的 `cn-link-amd64.tar.gz`、`cn-link-386.tar.gz`、`cn-link-arm64.tar.gz` 或 `cn-link-armv7.tar.gz`。使用 `docker load -i 文件名` 导入网关。完全离线时还需在联网设备上为目标架构拉取 Compose 指定的 Mihomo 镜像，使用 docker save 导出并在 VPS 上 docker load。按下表创建 .env，再运行 `docker compose up -d --no-build --pull never`。如需网页更新，将同版 updater.py 和 access.sh（如提供）放进 maintenance 目录，按下文启用。
+从[同一发行版](https://github.com/Cian-Jiang/cn-link/releases)下载 `compose.yaml`、对应的 `cn-link-<arch>.tar.gz` 和 `mihomo-<arch>.tar.gz`（支持 `amd64`、`386`、`arm64`、`armv7`）。使用 `docker load -i 文件名` 导入两个镜像。按下表创建 .env，再运行 `docker compose up -d --no-build --pull never`。如需网页更新，将同版 updater.py 和 access.sh（如提供）放进 maintenance 目录，按下文启用。
 
 ## 从源码在 Linux VPS 上启动
 
@@ -46,7 +46,7 @@ test -e .env || cp .env.example .env
 
 | 变量 | 用途 |
 | --- | --- |
-| ADMIN_PASSWORD | 首次创建管理员的密码，10–72 字节。可用 `openssl rand -hex 24` 生成。后续在网页修改，修改 .env 不会重置数据库里的密码。 |
+| ADMIN_PASSWORD | 首次创建管理员的密码，10–72 字节。可用 `openssl rand -hex 24` 生成。首次初始化并登录网页修改密码后，可安全清空 `.env` 中的该项，不影响后续重启。 |
 | WG_HOST | 客户端连接的 VPS 公网 IPv4 或域名，不带端口。可留空，在 VPN 页面填写后再下载配置。 |
 | WG_PORT | 默认 51820，宿主机映射到容器 51820/UDP。首次初始化也用作导出端口。之后改映射时同步调整网页的对外端口，重新导出客户端配置。 |
 | WEB_PORT | 管理网页端口，默认 8080/TCP。 |
@@ -84,7 +84,7 @@ docker compose logs --tail 30 cn-link
 sudo openssl x509 -in /opt/cn-link/.local/https/203.0.113.10/server.crt -noout -fingerprint -sha256 -enddate
 ```
 
-证书有效期 365 天。安装器在同一 IP 下复用有效证书，剩余不足一天时再次运行安装器会重新生成。更换 IP 或证书后，需重新核对指纹。不同设备可能需要分别信任。证书目录包含私钥 `server.key`，请勿共享。公网模式只提供 HTTPS，明文 HTTP 无法登录。
+证书有效期 365 天。网页“设置 → 后台访问”会显示证书到期日与剩余天数，支持点击“续签证书”（预览新指纹并在 3 分钟内登录确认，失败自动回滚）以及按需开启“到期前 30 天自动续签证书”（换证后指纹会变化）。安装器在同一 IP 下复用有效证书，剩余不足一天时再次运行安装器会重新生成。更换 IP 或证书后，需重新核对指纹。不同设备可能需要分别信任。证书目录包含私钥 `server.key`，请勿共享。公网模式只提供 HTTPS，明文 HTTP 无法登录。
 
 **更改端口或关闭公网入口**　新版网关和宿主机助手都已就绪时，直接使用[设置 → 后台访问](user-guide.md#7-在网页更改管理入口)。助手保存当前环境文件并重建容器。开启公网或更改公网地址、端口时，只有通过新 HTTPS 入口成功登录才会保留修改。网关启动失败、端口映射失败或公网入口就绪后 3 分钟内没有成功登录，助手会尝试恢复旧配置。若助手意外中断并留有未完成记录，下次启动会先恢复。只切换到本机时，助手核对本机映射和网关状态，通过后不会要求再次登录确认。
 

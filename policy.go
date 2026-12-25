@@ -58,14 +58,22 @@ func choose(c Config, health map[string]Health) string {
 	}
 	return reject
 }
-func stale(last time.Time, interval int) bool {
-	return time.Since(last) > time.Duration(interval+25)*time.Second
+// Scale the staleness window with batch count so a large failing candidate list
+// does not flap emergency direct access while a healthy round is still running.
+func staleWindow(c Config) time.Duration {
+	batches := (max(len(c.Order), 1) + 7) / 8
+	probes := max(len(c.Settings.Probes), 1)
+	roundBudget := batches * probes * 6
+	return time.Duration(max(c.Settings.Interval, roundBudget)+25) * time.Second
+}
+func stale(last time.Time, c Config) bool {
+	return time.Since(last) > staleWindow(c)
 }
 
 // Manual reordering and intermediate batches are not proof of a full outage.
 func (g *gateway) batchTarget(complete bool) string {
 	target := choose(g.cfg, g.health)
-	if target == direct && !complete && (g.active != direct || stale(g.lastResult, g.cfg.Settings.Interval)) {
+	if target == direct && !complete && (g.active != direct || stale(g.lastResult, g.cfg)) {
 		return reject
 	}
 	return target

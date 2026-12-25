@@ -59,9 +59,13 @@ jobs:
           tar czf release/cn-link-source.tar.gz -C "$RUNNER_TEMP" cn-link
       - name: Export public image downloads for hosts without registry access
         run: |
+          MIHOMO_VER=$(sed -n 's/.*MIHOMO_VERSION:-\([^}]*\)}.*/\1/p' compose.yaml)
+          test -n "$MIHOMO_VER"
           for arch in amd64 386 arm64 arm/v7; do
             docker pull --platform "linux/$arch" "$IMAGE:$VERSION"
             docker save --platform "linux/$arch" "$IMAGE:$VERSION" | gzip -1 > "release/cn-link-${arch//\//}.tar.gz"
+            docker pull --platform "linux/$arch" "metacubex/mihomo:$MIHOMO_VER"
+            docker save --platform "linux/$arch" "metacubex/mihomo:$MIHOMO_VER" | gzip -1 > "release/mihomo-${arch//\//}.tar.gz"
           done
       - name: Publish GitHub Release
         env:

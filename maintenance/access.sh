@@ -34,6 +34,18 @@ open_port() {
   fi
 }
 
+generate_cert() {
+  local public_ip=$1 dest_dir=$2 tmp=$3
+  valid_public_ip "$public_ip" || return 1
+  command -v openssl >/dev/null || { echo "需要安装 OpenSSL" >&2; return 1; }
+  mkdir -p "$dest_dir"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -sha256 -nodes \
+    -subj "/CN=$public_ip" -days 365 -addext "subjectAltName=IP:$public_ip" \
+    -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
+    -keyout "$tmp/server.key" -out "$tmp/server.crt"
+  mv "$tmp/server.key" "$tmp/server.crt" "$dest_dir/"
+}
+
 prepare_cert() {
   local public_ip=$1 tmp=$2 tls_dir
   valid_public_ip "$public_ip" || return 1
@@ -42,11 +54,7 @@ prepare_cert() {
   mkdir -p "$tls_dir"
   if [[ ! -s $tls_dir/server.key || ! -s $tls_dir/server.crt ]] ||
      ! openssl x509 -in "$tls_dir/server.crt" -noout -checkend 86400 >/dev/null; then
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -sha256 -nodes \
-      -subj "/CN=$public_ip" -days 365 -addext "subjectAltName=IP:$public_ip" \
-      -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
-      -keyout "$tmp/server.key" -out "$tmp/server.crt"
-    mv "$tmp/server.key" "$tmp/server.crt" "$tls_dir/"
+    generate_cert "$public_ip" "$tls_dir" "$tmp"
   fi
 }
 
@@ -57,6 +65,18 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
       tmp=$(mktemp -d ./.cert.XXXXXX)
       trap 'rm -rf -- "$tmp"' EXIT
       prepare_cert "$2" "$tmp"
+      openssl x509 -in ".local/https/$2/server.crt" -noout -fingerprint -sha256
+      ;;
+    stage)
+      tmp=$(mktemp -d ./.cert.XXXXXX)
+      trap 'rm -rf -- "$tmp"' EXIT
+      generate_cert "$2" ".local/https/$2/staging" "$tmp"
+      openssl x509 -in ".local/https/$2/staging/server.crt" -noout -fingerprint -sha256
+      ;;
+    renew)
+      tmp=$(mktemp -d ./.cert.XXXXXX)
+      trap 'rm -rf -- "$tmp"' EXIT
+      generate_cert "$2" ".local/https/$2" "$tmp"
       openssl x509 -in ".local/https/$2/server.crt" -noout -fingerprint -sha256
       ;;
     open)

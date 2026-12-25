@@ -213,7 +213,7 @@ func TestSubscriptionFileUpload(t *testing.T) {
 	}
 	defer g.db.Close()
 	const content = "proxies:\n  - {name: home, type: http, server: example.org, port: 80}\n"
-	original, err := readFeed(Feed{ID: "local", Name: "home.yaml"}, []byte(content))
+	original, _, _, err := readFeed(Feed{ID: "local", Name: "home.yaml"}, []byte(content))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,5 +300,106 @@ func TestBulkCandidates(t *testing.T) {
 	g.health["d"] = Health{State: "up"}
 	if g.batchTarget(false) != "d" {
 		t.Fatal("healthy candidate should be usable before remaining checks finish")
+	}
+}
+
+func TestSubscriptionSkipDedupAndMergeProviders(t *testing.T) {
+	const mixed = `proxies:
+  - {type: http, name: "剩余流量 100G", server: 127.0.0.1, port: 80}
+  - {type: http, name: "IPv6节点", server: "2001:db8::1", port: 443}
+  - {type: ss, name: "上海", server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: p1}
+  - {type: ss, name: "上海", server: 8.8.8.8, port: 8388, cipher: aes-128-gcm, password: p2}
+proxy-providers:
+  backup:
+    type: inline
+    payload:
+      - {type: http, name: "说明", server: 0.0.0.0, port: 80}
+      - {type: socks5, name: "广州", server: example.org, port: 1080}
+`
+	nodes, skipped, renamed, err := parseNodesDetailed(t.Context(), "mix", []byte(mixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 3 || skipped != 3 || renamed != 1 {
+		t.Fatalf("got len=%d skipped=%d renamed=%d", len(nodes), skipped, renamed)
+	}
+	names := []string{nodes[0].Name, nodes[1].Name, nodes[2].Name}
+	if !slices.Equal(names, []string{"上海", "上海 #2", "backup · 广州"}) {
+		t.Fatalf("unexpected merged names: %v", names)
+	}
+}
+
+func TestStaleWindowScaling(t *testing.T) {
+	small := Config{
+		Order:    []string{"1", "2", "3"},
+		Settings: Settings{Interval: 30, Probes: []string{"https://a.example", "https://b.example"}},
+	}
+	if got := staleWindow(small); got != 55*time.Second {
+		t.Fatalf("small window = %v, want 55s", got)
+	}
+	largeOrder := make([]string, 48)
+	large := Config{
+		Order:    largeOrder,
+		Settings: Settings{Interval: 30, Probes: []string{"https://a.example", "https://b.example"}},
+	}
+	if got := staleWindow(large); got != 97*time.Second {
+		t.Fatalf("large window = %v, want 97s", got)
+	}
+}
+
+func TestPerIPLoginRateLimitAndJSONError(t *testing.T) {
+	t.Setenv("ADMIN_PASSWORD", "test-secret-123")
+	t.Setenv("WG_HOST", "")
+	t.Setenv("WG_PORT", "51820")
+	g, err := openGateway(filepath.Join(t.TempDir(), "rate.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.db.Close()
+	h := handler(g)
+	post := func(ip, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/login", strings.NewReader(body))
+		req.RemoteAddr = ip + ":12345"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CN-Link", "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	for range 10 {
+		if w := post("203.0.113.10", `{"Password":"wrong-password"}`); w.Code != 400 {
+			t.Fatalf("expected 400, got %d", w.Code)
+		}
+	}
+	blocked := post("203.0.113.10", `{"Password":"test-secret-123"}`)
+	if blocked.Code != 400 || !strings.Contains(blocked.Body.String(), "尝试过多") {
+		t.Fatalf("attacker IP not rate-limited: %d %s", blocked.Code, blocked.Body.String())
+	}
+	ok := post("198.51.100.5", `{"Password":"test-secret-123"}`)
+	if ok.Code != 200 {
+		t.Fatalf("other IP should not be locked out: %d %s", ok.Code, ok.Body.String())
+	}
+	badJSON := post("198.51.100.5", `{"Hours": 1.5}`)
+	var payload map[string]string
+	if badJSON.Code != 400 || json.Unmarshal(badJSON.Body.Bytes(), &payload) != nil || payload["Error"] == "" {
+		t.Fatalf("expected JSON error body on 400: %d %s", badJSON.Code, badJSON.Body.String())
+	}
+}
+
+func TestFirewallICMPModesAndPasswordLength(t *testing.T) {
+	modeB := firewall(false)
+	if !strings.Contains(modeB, `iifname "wg0" meta l4proto icmp icmp type echo-request accept`) {
+		t.Fatal("default mode B must allow pinging gateway")
+	}
+	if strings.Contains(modeB, `iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto icmp`) {
+		t.Fatal("default mode B must not forward ICMP to cn-tun")
+	}
+	modeC := firewall(true)
+	if !strings.Contains(modeC, `iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept`) {
+		t.Fatal("mode C must allow IPv4 ICMP forwarding to cn-tun")
+	}
+	t.Setenv("ADMIN_PASSWORD", strings.Repeat("a", 73))
+	if _, err := openGateway(filepath.Join(t.TempDir(), "long.db")); err == nil || !strings.Contains(err.Error(), "10–72") {
+		t.Fatalf("expected clean length error for >72 byte password, got %v", err)
 	}
 }

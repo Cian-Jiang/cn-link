@@ -1,8 +1,12 @@
 package main
 
 import (
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"strconv"
@@ -15,10 +19,11 @@ type webPlan struct {
 	IP          string
 	Port        int
 	Fingerprint string
+	Renew       bool
 }
 
 type updateStatus struct {
-	WebSupported, WebChanging, WebFailed                                                    bool
+	WebSupported, WebChanging, WebFailed, WebAutoRenew                                      bool
 	WebMessage                                                                              string
 	WebPlan                                                                                 *webPlan
 	Online, Busy, Failed, AppUpdating                                                       bool
@@ -104,17 +109,43 @@ func queueUpdate(action, target string) error {
 	return nil
 }
 
+func certInfo() (int64, string) {
+	if os.Getenv("WEB_PUBLIC_IP") == "" {
+		return 0, ""
+	}
+	raw, err := os.ReadFile("/run/cn-link-tls/server.crt")
+	if err != nil {
+		return 0, ""
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return 0, ""
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return 0, ""
+	}
+	sum := sha256.Sum256(cert.Raw)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return cert.NotAfter.Unix(), strings.Join(parts, ":")
+}
+
 func webAccess() object {
 	u := updateState()
 	port, _ := strconv.Atoi(os.Getenv("WEB_PORT"))
 	if port == 0 {
 		port = 8080
 	}
+	expires, fp := certInfo()
 	return object{"IP": os.Getenv("WEB_PUBLIC_IP"), "Port": port, "Available": u.Online && u.WebSupported,
-		"Busy": u.Busy, "Changing": u.WebChanging, "Plan": u.WebPlan, "Message": u.WebMessage, "Failed": u.WebFailed}
+		"Busy": u.Busy, "Changing": u.WebChanging, "Plan": u.WebPlan, "Message": u.WebMessage, "Failed": u.WebFailed,
+		"CertExpires": expires, "CertFingerprint": fp, "AutoRenew": u.WebAutoRenew}
 }
 
-func requestWebAccess(op string, settings Settings) error {
+func requestWebAccess(op, mode string, settings Settings) error {
 	updateMu.Lock()
 	defer updateMu.Unlock()
 	s := updateState()
@@ -135,10 +166,31 @@ func requestWebAccess(op string, settings Settings) error {
 		return errors.New("管理端口应为 1–65535")
 	}
 	port := strconv.Itoa(settings.Port)
-	if ip == os.Getenv("WEB_PUBLIC_IP") && port == os.Getenv("WEB_PORT") {
+	currentPort := os.Getenv("WEB_PORT")
+	if currentPort == "" {
+		currentPort = "8080"
+	}
+	renew := mode == "renew"
+	if renew {
+		if ip == "" || ip != os.Getenv("WEB_PUBLIC_IP") || port != currentPort {
+			return errors.New("仅可为当前公网 HTTPS 入口续签证书")
+		}
+		if op == "web-apply" && (s.WebPlan == nil || !s.WebPlan.Renew || s.WebPlan.IP != ip || s.WebPlan.Port != settings.Port) {
+			return errors.New("请重新预览续签后的证书指纹")
+		}
+		action := "web-renew-prepare"
+		if op == "web-apply" {
+			action = "web-renew-apply"
+		}
+		if err := os.Mkdir("/updates/requests/"+action+"-"+ip+"-"+port, 0700); err != nil {
+			return errors.New("无法提交续签请求，请检查助手")
+		}
+		return nil
+	}
+	if ip == os.Getenv("WEB_PUBLIC_IP") && port == currentPort {
 		return errors.New("管理入口未改变")
 	}
-	if op == "web-apply" && (s.WebPlan == nil || s.WebPlan.IP != ip || s.WebPlan.Port != settings.Port) {
+	if op == "web-apply" && (s.WebPlan == nil || s.WebPlan.Renew || s.WebPlan.IP != ip || s.WebPlan.Port != settings.Port) {
 		return errors.New("请重新预览管理入口")
 	}
 	if err := os.Mkdir("/updates/requests/"+op+"-"+ip+"-"+port, 0700); err != nil {
@@ -147,11 +199,35 @@ func requestWebAccess(op string, settings Settings) error {
 	return nil
 }
 
+func requestWebAutoRenew(enabled bool) error {
+	updateMu.Lock()
+	defer updateMu.Unlock()
+	s := updateState()
+	if !s.Online || !s.WebSupported {
+		return errors.New("请先启用支持后台访问设置的宿主机助手")
+	}
+	if s.Busy {
+		return errors.New("已有维护任务正在执行")
+	}
+	flag := "0"
+	if enabled {
+		flag = "1"
+	}
+	if err := os.Mkdir("/updates/requests/web-autorenew-"+flag, 0700); err != nil {
+		return errors.New("无法更新自动续签设置，请检查助手")
+	}
+	return nil
+}
+
 // Only a successful login served by the requested TLS listener proves that
 // the new public endpoint can be reached.
 func confirmPublicLogin() {
 	s := updateState()
-	if s.WebChanging && s.WebPlan != nil && s.WebPlan.IP != "" && s.WebPlan.IP == os.Getenv("WEB_PUBLIC_IP") && strconv.Itoa(s.WebPlan.Port) == os.Getenv("WEB_PORT") {
+	currentPort := os.Getenv("WEB_PORT")
+	if currentPort == "" {
+		currentPort = "8080"
+	}
+	if s.WebChanging && s.WebPlan != nil && s.WebPlan.IP != "" && s.WebPlan.IP == os.Getenv("WEB_PUBLIC_IP") && strconv.Itoa(s.WebPlan.Port) == currentPort {
 		_ = os.Mkdir("/updates/requests/web-login", 0700)
 	}
 }

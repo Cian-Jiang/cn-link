@@ -173,7 +173,7 @@ func (g *gateway) reconcile() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.wgOK {
-		if err := initNetwork(); err != nil {
+		if err := initNetwork(g.cfg.Settings.AllowICMP); err != nil {
 			g.offline(err)
 			return
 		}
@@ -210,7 +210,7 @@ func (g *gateway) reconcile() {
 			return
 		}
 		target := g.active
-		if stale(g.lastResult, g.cfg.Settings.Interval) {
+		if stale(g.lastResult, g.cfg) {
 			target = reject
 		}
 		if err = g.apply(target); err != nil {

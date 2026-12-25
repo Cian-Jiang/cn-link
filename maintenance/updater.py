@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -17,6 +18,21 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_REPO = "Cian-Jiang/cn-link"
 APP_IMAGE = "ghcr.io/cian-jiang/cn-link:"
 ACTIONS = ("check", "cn-link", "mihomo", "packages", "kernel")
+CERT_RENEW_WINDOW_SEC = 30 * 86400
+AUTO_RENEW_INTERVAL_SEC = 6 * 3600
+
+
+def arch_name():
+    m = platform.machine().lower()
+    if m in ("x86_64", "amd64"):
+        return "amd64"
+    if re.fullmatch(r"i[3-6]86", m):
+        return "386"
+    if m in ("aarch64", "arm64"):
+        return "arm64"
+    if m.startswith("armv7"):
+        return "armv7"
+    raise ValueError(f"Unsupported architecture: {m}")
 
 
 def run(*args, timeout=90, stdin=None):
@@ -63,6 +79,8 @@ class Worker:
         self.base = ROOT/".local"/"updates"/args.project
         self.pending = self.base/"app-pending.json"
         self.web_backup = self.base/"web-previous.env"
+        self.cert_backup = self.base/"cert-backup"
+        self.cert_backup_meta = self.base/"cert-backup.json"
         self.backup = self.base/"app-backup"
         self.requests = self.base/"requests"
         self.status = self.base/"status"/"state.json"
@@ -74,17 +92,71 @@ class Worker:
         if self.s.get("Busy"):
             self.s.update(Message="上次任务中断，请核对运行版本和服务状态", Failed=True)
         self.s.update(Busy=False, AppUpdating=False, AppLatest="", AppCurrent="", KernelPackage=self.package, Latest="", KernelCandidate="", KernelInstalled="", Checked=0)
-        self.s.update(WebSupported=(ROOT/"maintenance/access.sh").is_file(), WebChanging=False, WebPlan=None)
+        self.s.update(WebSupported=(ROOT/"maintenance/access.sh").is_file(), WebChanging=False, WebPlan=None,
+                      WebAutoRenew=self.env_value("WEB_CERT_AUTO_RENEW") == "1")
         for action in (*ACTIONS, *(p.name for p in self.requests.glob("web-*"))):
             if (self.requests/action).is_dir():
                 (self.requests/action).rmdir()
                 self.s.update(Message="助手启动前的请求已取消，请重新提交", Failed=True)
-        if self.web_backup.exists():
+        if self.web_backup.exists() or self.cert_backup_meta.exists():
             self.restore_web()
         if self.pending.exists():
             self.recover_app()
             self.s.update(Busy=False, AppUpdating=False)
+        self.next_cert_check = time.monotonic() + 10
         self.publish()
+
+    def env_value(self, key):
+        if self.env.is_file():
+            for line in reversed(self.env.read_text().splitlines()):
+                m = re.match(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=\s*(.*)\s*$", line)
+                if m:
+                    val = m[1].strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1]
+                    return val
+        return os.environ.get(key, "").strip()
+
+    def github_url(self, url):
+        proxy = self.env_value("GITHUB_PROXY").rstrip("/")
+        return f"{proxy}/{url}" if proxy else url
+
+    def pull_or_load_app(self, tag):
+        image = APP_IMAGE + tag
+        mirror = self.env_value("GHCR_MIRROR").rstrip("/")
+        if mirror:
+            mirrored = f"{mirror}/cian-jiang/cn-link:{tag}"
+            try:
+                run("docker", "pull", mirrored, timeout=600)
+                run("docker", "tag", mirrored, image, timeout=30)
+                return
+            except Exception:
+                pass
+        try:
+            run("docker", "pull", image, timeout=600)
+            return
+        except Exception:
+            pass
+        self.publish(Message=f"镜像仓库不可用，正从 GitHub Release 下载 CN-Link {tag} 离线包")
+        url = self.github_url(f"https://github.com/{APP_REPO}/releases/download/{tag}/cn-link-{arch_name()}.tar.gz")
+        with tempfile.NamedTemporaryFile(dir=self.base, prefix="app-", suffix=".tar.gz") as f:
+            with urllib.request.urlopen(url, timeout=600) as resp:
+                shutil.copyfileobj(resp, f)
+            f.flush()
+            run("docker", "load", "-i", f.name, timeout=300)
+
+    def pull_mihomo(self, tag):
+        image = "metacubex/mihomo:" + tag
+        mirror = self.env_value("DOCKER_MIRROR").rstrip("/")
+        if mirror:
+            mirrored = f"{mirror}/{image}"
+            try:
+                run("docker", "pull", mirrored, timeout=600)
+                run("docker", "tag", mirrored, image, timeout=30)
+                return
+            except Exception:
+                pass
+        run("docker", "pull", image, timeout=600)
 
     def publish(self, **changes):
         self.s.update(changes)
@@ -141,7 +213,7 @@ class Worker:
         lines = self.env.read_text().splitlines()
         lines = [x for x in lines if not re.match(r"^\s*(export\s+)?MIHOMO_VERSION\s*=", x)]
         tmp = self.env.with_name(self.env.name+".updating")
-        with tmp.open("x") as f:
+        with tmp.open("w") as f:
             f.write("\n".join(lines + ["MIHOMO_VERSION="+tag, ""]))
         tmp.replace(self.env)
 
@@ -201,7 +273,7 @@ class Worker:
         if volume != self.project+"_state":
             raise ValueError("无法确认原数据卷，未改动服务")
         self.publish(Message=f"正在下载 CN-Link {tag}，当前服务继续运行")
-        run("docker", "pull", APP_IMAGE+tag, timeout=600)
+        self.pull_or_load_app(tag)
         expected = run("docker", "image", "inspect", "--format", "{{.Id}}", APP_IMAGE+tag)
         if run("docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.version"}}', APP_IMAGE+tag) != tag:
             raise ValueError("镜像版本与发行版不符，未改动服务")
@@ -246,7 +318,7 @@ class Worker:
             tag = self.s["Latest"]
             if version(tag) <= version(old) or latest() != tag:
                 raise ValueError("请重新检查 Mihomo 版本")
-            run("docker", "pull", "metacubex/mihomo:"+tag, timeout=600)
+            self.pull_mihomo(tag)
             self.pin(tag)
         else:
             if (image.removesuffix(":latest") != self.project+"-cn-link"
@@ -282,12 +354,40 @@ class Worker:
             fingerprint = run("bash", "maintenance/access.sh", "certificate", ip).split("=", 1)[1]
         return dict(IP=ip, Port=port, Fingerprint=fingerprint)
 
+    def backup_cert(self, ip):
+        tls_dir = ROOT/".local"/"https"/ip
+        if self.cert_backup.exists():
+            shutil.rmtree(self.cert_backup)
+        self.cert_backup.mkdir(mode=0o700)
+        for name in ("server.key", "server.crt"):
+            shutil.copy2(tls_dir/name, self.cert_backup/name)
+        tmp = self.cert_backup_meta.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"ip": ip}))
+        tmp.replace(self.cert_backup_meta)
+
+    def clear_cert_backup(self):
+        if self.cert_backup_meta.exists():
+            self.cert_backup_meta.unlink()
+        if self.cert_backup.exists():
+            shutil.rmtree(self.cert_backup)
+
     def restore_web(self):
-        self.publish(WebChanging=False, WebPlan=None, WebMessage="正在恢复原管理入口")
-        self.write_env(self.web_backup.read_text())
+        self.publish(WebChanging=False, WebPlan=None, WebMessage="正在恢复原管理入口或原证书")
+        if self.web_backup.exists():
+            self.write_env(self.web_backup.read_text())
+        if self.cert_backup_meta.exists():
+            meta = json.loads(self.cert_backup_meta.read_text())
+            tls_dir = ROOT/".local"/"https"/meta["ip"]
+            tls_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("server.key", "server.crt"):
+                src = self.cert_backup/name
+                if src.is_file():
+                    shutil.copy2(src, tls_dir/name)
         self.restart("cn-link")
-        self.web_backup.unlink()
-        self.publish(WebMessage="新入口未通过检查或未及时登录，已恢复原管理入口", WebFailed=True)
+        if self.web_backup.exists():
+            self.web_backup.unlink()
+        self.clear_cert_backup()
+        self.publish(WebMessage="新入口或新证书未通过检查或未及时登录，已恢复原配置", WebFailed=True)
 
     def write_env(self, data):
         tmp = self.env.with_name(self.env.name+".web-tmp")
@@ -295,8 +395,95 @@ class Worker:
             f.write(data)
         tmp.replace(self.env)
 
+    def set_auto_renew(self, enabled):
+        original = self.env.read_text() if self.env.is_file() else ""
+        lines = [line for line in original.splitlines()
+                 if not re.match(r"^\s*(export\s+)?WEB_CERT_AUTO_RENEW\s*=", line)]
+        lines.append(f"WEB_CERT_AUTO_RENEW={'1' if enabled else '0'}")
+        self.write_env("\n".join(lines)+"\n")
+        msg = "已开启证书到期前 30 天自动续签" if enabled else "已关闭证书自动续签"
+        self.publish(WebAutoRenew=enabled, WebMessage=msg, WebFailed=False)
+        return msg
+
+    def renew_cert(self, action, ip, port):
+        if self.pending.exists() or self.web_backup.exists() or self.cert_backup_meta.exists():
+            raise ValueError("上次任务尚未恢复，请检查助手日志")
+        if not ip or str(ipaddress.IPv4Address(ip)) != ip or not 1 <= port <= 65535:
+            raise ValueError("无效的公网入口参数")
+        if ip != self.env_value("WEB_PUBLIC_IP") or str(port) != (self.env_value("WEB_PORT") or "8080"):
+            raise ValueError("仅可为当前公网 HTTPS 入口续签证书")
+        if action == "prepare":
+            fp = run("bash", "maintenance/access.sh", "stage", ip).split("=", 1)[1]
+            plan = dict(IP=ip, Port=port, Fingerprint=fp, Renew=True)
+            self.publish(WebPlan=plan, WebMessage="", WebFailed=False)
+            return "新证书已生成，请核对指纹后确认续签"
+        plan = self.s.get("WebPlan")
+        if not plan or not plan.get("Renew") or plan.get("IP") != ip or plan.get("Port") != port:
+            raise ValueError("续签计划已变化，请重新预览")
+        tls_dir = ROOT/".local"/"https"/ip
+        staging = tls_dir/"staging"
+        if not (staging/"server.key").is_file() or not (staging/"server.crt").is_file():
+            raise ValueError("预生成证书已缺失，请重新预览")
+        confirmation = self.requests/"web-login"
+        if confirmation.is_dir():
+            confirmation.rmdir()
+        self.backup_cert(ip)
+        try:
+            self.publish(WebChanging=True, WebMessage="正在更换证书并重启后台", WebFailed=False)
+            for name in ("server.key", "server.crt"):
+                (staging/name).replace(tls_dir/name)
+            shutil.rmtree(staging, ignore_errors=True)
+            self.restart("cn-link")
+            self.publish(WebMessage="新证书已启用，请在 3 分钟内重新登录确认")
+            deadline = time.monotonic() + 180
+            while not confirmation.is_dir():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("No login after certificate renewal")
+                time.sleep(1)
+            confirmation.rmdir()
+            self.clear_cert_backup()
+        except Exception:
+            self.restore_web()
+            raise ValueError(self.s["WebMessage"])
+        self.publish(WebPlan=None, WebChanging=False, WebMessage="公网证书续签已生效", WebFailed=False)
+        return "公网证书续签已生效"
+
+    def maybe_auto_renew(self):
+        if time.monotonic() < self.next_cert_check:
+            return
+        self.next_cert_check = time.monotonic() + AUTO_RENEW_INTERVAL_SEC
+        if not self.s.get("WebAutoRenew") or not self.s.get("WebSupported"):
+            return
+        if self.pending.exists() or self.web_backup.exists() or self.cert_backup_meta.exists():
+            return
+        ip = self.env_value("WEB_PUBLIC_IP")
+        if not ip:
+            return
+        cert = ROOT/".local"/"https"/ip/"server.crt"
+        if not cert.is_file():
+            return
+        check = subprocess.run(["openssl", "x509", "-in", str(cert), "-noout", "-checkend", str(CERT_RENEW_WINDOW_SEC)],
+                               cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if check.returncode == 0:
+            return
+        self.publish(Busy=True, WebChanging=True, WebFailed=False, WebMessage="检测到公网证书即将到期，正在自动续签")
+        try:
+            self.backup_cert(ip)
+            fp = run("bash", "maintenance/access.sh", "renew", ip).split("=", 1)[1]
+            self.restart("cn-link")
+            self.clear_cert_backup()
+            self.publish(WebMessage=f"公网证书已自动续签，新指纹为 {fp}", WebFailed=False)
+        except Exception as exc:
+            print("auto-renew:", type(exc).__name__, flush=True)
+            try:
+                self.restore_web()
+            except Exception:
+                self.publish(WebMessage="证书自动续签失败且恢复异常，请检查宿主机日志", WebFailed=True)
+        finally:
+            self.publish(Busy=False, WebChanging=False)
+
     def change_web(self, action, ip, port):
-        if self.pending.exists() or self.web_backup.exists():
+        if self.pending.exists() or self.web_backup.exists() or self.cert_backup_meta.exists():
             raise ValueError("上次任务尚未恢复，请检查助手日志")
         plan = self.web_plan(ip, port)
         if action == "prepare":
@@ -328,9 +515,15 @@ class Worker:
             if bound != f"{'0.0.0.0' if ip else '127.0.0.1'}:{port}":
                 raise RuntimeError("Unexpected web port mapping")
             if ip:
+                fw_warn = False
                 if "CN_LINK_FIREWALL=0" not in lines:
-                    run("bash", "maintenance/access.sh", "open", str(port))
-                self.publish(WebMessage="新入口已启动，等待在新地址登录")
+                    try:
+                        run("bash", "maintenance/access.sh", "open", str(port))
+                    except Exception:
+                        fw_warn = True
+                wait_msg = ("新入口已启动（主机防火墙未能自动放行，请手动核对端口），等待在新地址登录"
+                            if fw_warn else "新入口已启动，等待在新地址登录")
+                self.publish(WebMessage=wait_msg)
                 deadline = time.monotonic() + 180
                 while not confirmation.is_dir():
                     if time.monotonic() >= deadline:
@@ -345,10 +538,16 @@ class Worker:
         return "管理入口设置已生效"
 
     def execute(self, action):
+        auto = re.fullmatch(r"web-autorenew-(0|1)", action)
+        if auto:
+            return self.set_auto_renew(auto[1] == "1")
+        renew = re.fullmatch(r"web-renew-(prepare|apply)-([0-9.]{1,15})-([0-9]{1,5})", action)
+        if renew:
+            return self.renew_cert(renew[1], renew[2], int(renew[3]))
         match = re.fullmatch(r"web-(prepare|apply)-([0-9.]{0,15})-([0-9]{1,5})", action)
         if match:
             return self.change_web(match[1], match[2], int(match[3]))
-        if self.web_backup.exists():
+        if self.web_backup.exists() or self.cert_backup_meta.exists():
             raise ValueError("管理入口尚未恢复，请检查宿主机助手日志")
         if self.pending.exists():
             raise ValueError("上次升级尚未恢复，请检查宿主机助手日志")
@@ -403,6 +602,7 @@ class Worker:
                     self.publish(Message="任务失败，请检查宿主机更新助手日志及运行版本", Failed=True)
                 finally:
                     self.publish(Busy=False, AppUpdating=False, WebChanging=False)
+            self.maybe_auto_renew()
             time.sleep(1)
 
 
