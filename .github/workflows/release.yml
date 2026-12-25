@@ -36,6 +36,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/386,linux/arm64,linux/arm/v7
           push: true
+          build-args: CN_LINK_VERSION=${{ env.VERSION }}
           tags: |
             ${{ env.IMAGE }}:${{ env.VERSION }}
             ${{ env.IMAGE }}:latest
@@ -73,6 +74,8 @@ jobs:
           \`\`\`
 
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
+
+          已启用新版助手时，可在“设置 → 组件更新”中升级 CN-Link。v1.0.1 用户首次接入请执行上面的命令并启用助手。
 
           CN-Link 原创代码使用 MIT。链接 Mihomo 的网关程序按 GPLv3 分发，对应源码及 Go 依赖见 cn-link-source.tar.gz。
           NOTES

@@ -263,6 +263,13 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
+	if op != "login" && op != "logout" && op != "components" && op != "config" {
+		if u := updateState(); u.Online && u.AppUpdating {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(object{"Error": "CN-Link 正在升级，请稍后再操作"})
+			return
+		}
+	}
 	var a Action
 	if op != "upload" {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&a); err != nil {

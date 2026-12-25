@@ -3,6 +3,7 @@ import { ArrowUpCircle, RefreshCw } from "lucide-react";
 import { request, stamp } from "./api";
 
 type Versions = {
+  AppVersion: string;
   WireGuard: string;
   Linux: string;
   Mihomo: string;
@@ -14,6 +15,8 @@ type Versions = {
     Failed: boolean;
     Message: string;
     Latest: string;
+    AppLatest: string;
+    AppCurrent: string;
     KernelPackage: string;
     KernelInstalled: string;
     KernelCandidate: string;
@@ -32,7 +35,10 @@ export function Components() {
     async function load() {
       try {
         const result = await request("components", {});
-        if (live) setData(result);
+        if (live) {
+          setData(result);
+          if (!result.Update.Busy) sessionStorage.removeItem("appUpgrade");
+        }
       } catch {
         if (live) setData(undefined);
       }
@@ -51,6 +57,7 @@ export function Components() {
     choose("");
     try {
       await request("maintenance", { ID, Name });
+      if (ID === "cn-link") sessionStorage.setItem("appUpgrade", Name);
       setData(await request("components", {}));
     } catch (e) {
       setError(e instanceof Error ? e.message : "请核对任务状态");
@@ -82,6 +89,11 @@ export function Components() {
       </div>
     );
   }
+  const appNewer =
+    !!u?.AppLatest &&
+    !!u.AppCurrent &&
+    u.AppCurrent === data?.AppVersion &&
+    u.AppLatest.localeCompare(u.AppCurrent, "en", { numeric: true }) > 0;
   const newer =
     !!u?.Latest &&
     !!data?.Mihomo &&
@@ -128,6 +140,50 @@ export function Components() {
       )}
       {data && u && (
         <>
+          <div className="row">
+            <div className="grow">
+              <b>CN-Link 网关</b>
+              <p>
+                {data.AppVersion && data.AppVersion !== "dev"
+                  ? "运行版本 " + data.AppVersion
+                  : "源码构建"}
+                {u.AppLatest && " · 最新正式版 " + u.AppLatest}
+              </p>
+              {u.AppLatest && (
+                <p>
+                  <a
+                    href={
+                      "https://github.com/Cian-Jiang/cn-link/releases/tag/" +
+                      u.AppLatest
+                    }
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    查看发行说明
+                  </a>
+                </p>
+              )}
+              {u.Online &&
+                u.AppLatest &&
+                (!u.AppCurrent || u.AppCurrent !== data.AppVersion) && (
+                  <p>
+                    网页升级适用于安装脚本部署的正式版。请核对部署方式和更新助手。
+                  </p>
+                )}
+            </div>
+            {appNewer
+              ? action(
+                  "cn-link",
+                  "升级 CN-Link",
+                  "升级到 " +
+                    u.AppLatest +
+                    "，保留原配置。下载后会暂停 VPN、备份数据库并重启网关。启动检查失败将自动回滚。请用原密码重新登录后台。",
+                  u.AppLatest,
+                )
+              : u.AppLatest &&
+                u.AppCurrent &&
+                u.AppCurrent === data.AppVersion && <span>无需升级</span>}
+          </div>
           <div className="row">
             <div className="grow">
               <b>Mihomo 代理内核</b>

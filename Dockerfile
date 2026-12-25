@@ -23,4 +23,6 @@ RUN apk upgrade --no-cache && apk add --no-cache ca-certificates iproute2 nftabl
 WORKDIR /srv
 COPY --from=build /cn-link /usr/local/bin/cn-link
 COPY LICENSE docs/licenses/ /usr/share/licenses/cn-link/
+ARG CN_LINK_VERSION=dev
+ENV CN_LINK_VERSION=$CN_LINK_VERSION
 ENTRYPOINT ["cn-link"]

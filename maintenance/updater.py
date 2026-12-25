@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -12,7 +13,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIONS = ("check", "mihomo", "packages", "kernel")
+APP_REPO = "Cian-Jiang/cn-link"
+APP_IMAGE = "ghcr.io/cian-jiang/cn-link:"
+ACTIONS = ("check", "cn-link", "mihomo", "packages", "kernel")
 
 
 def run(*args, timeout=90, stdin=None):
@@ -28,8 +31,8 @@ def version(tag):
     return tuple(map(int, tag[1:].split(".")))
 
 
-def latest():
-    with urllib.request.urlopen("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest", timeout=15) as r:
+def latest(repo="MetaCubeX/mihomo"):
+    with urllib.request.urlopen(f"https://api.github.com/repos/{repo}/releases/latest", timeout=15) as r:
         release = json.load(r)
     if release["draft"] or release["prerelease"]:
         raise ValueError("Not a stable release")
@@ -57,6 +60,8 @@ class Worker:
         self.env = Path(args.env_file).resolve()
         self.dc = ["docker", "compose", "-f", str(ROOT/"compose.yaml"), "-p", args.project, "--env-file", str(self.env)]
         self.base = ROOT/".local"/"updates"/args.project
+        self.pending = self.base/"app-pending.json"
+        self.backup = self.base/"app-backup"
         self.requests = self.base/"requests"
         self.status = self.base/"status"/"state.json"
         self.requests.mkdir(parents=True, exist_ok=True)
@@ -66,11 +71,14 @@ class Worker:
         self.s = json.loads(self.status.read_text()) if self.status.exists() else {}
         if self.s.get("Busy"):
             self.s.update(Message="上次任务中断，请核对运行版本和服务状态", Failed=True)
-        self.s.update(Busy=False, KernelPackage=self.package, Latest="", KernelCandidate="", KernelInstalled="", Checked=0)
+        self.s.update(Busy=False, AppUpdating=False, AppLatest="", AppCurrent="", KernelPackage=self.package, Latest="", KernelCandidate="", KernelInstalled="", Checked=0)
         for action in ACTIONS:
             if (self.requests/action).is_dir():
                 (self.requests/action).rmdir()
                 self.s.update(Message="助手启动前的请求已取消，请重新提交", Failed=True)
+        if self.pending.exists():
+            self.recover_app()
+            self.s.update(Busy=False, AppUpdating=False)
         self.publish()
 
     def publish(self, **changes):
@@ -84,11 +92,16 @@ class Worker:
 
     def check(self):
         errors = []
-        self.publish(Latest="", KernelInstalled="", KernelCandidate="", Checked=0)
+        self.publish(Latest="", AppLatest="", AppCurrent="", KernelInstalled="", KernelCandidate="", Checked=0)
+        try:
+            self.publish(AppLatest=latest(APP_REPO))
+            self.publish(AppCurrent=self.running_app()[0])
+        except Exception:
+            errors.append("无法检查 CN-Link 正式版或运行镜像")
         try:
             self.publish(Latest=latest())
         except Exception:
-            errors.append("无法获取 GitHub 正式版")
+            errors.append("无法获取 Mihomo 正式版")
         if self.package:
             try:
                 run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", timeout=300)
@@ -127,6 +140,98 @@ class Worker:
             f.write("\n".join(lines + ["MIHOMO_VERSION="+tag, ""]))
         tmp.replace(self.env)
 
+    def running_app(self):
+        cid = self.compose("ps", "-q", "cn-link")
+        info = json.loads(run("docker", "inspect", cid))[0]
+        image = info["Config"]["Image"]
+        if not image.startswith(APP_IMAGE):
+            return "", info
+        tag = image.removeprefix(APP_IMAGE)
+        version(tag)
+        return tag, info
+
+    def write_compose(self, text):
+        tmp = ROOT/"compose.yaml.updating"
+        tmp.write_text(text)
+        tmp.replace(ROOT/"compose.yaml")
+
+    def snapshot(self, saved, restore=False):
+        # Read the whole stopped SQLite directory, including any journal.
+        # The backup is not mounted into either gateway container.
+        command = "test -s /data/gateway.db && cp -a /data/. /backup/"
+        if restore:
+            command = ("test -s /backup/gateway.db && "
+                       "rm -f /data/gateway.db /data/gateway.db-journal /data/gateway.db-wal /data/gateway.db-shm && "
+                       "cp -a /backup/. /data/")
+        run("docker", "run", "--rm", "--network=none", "--entrypoint", "sh",
+            "--mount", f"type=volume,src={saved['volume']},dst=/data"+("" if restore else ",readonly"),
+            "--mount", f"type=bind,src={self.backup},dst=/backup"+(",readonly" if restore else ""),
+            saved["image"], "-ec", command, timeout=180)
+
+    def recover_app(self):
+        saved = json.loads(self.pending.read_text())
+        self.publish(Busy=True, AppUpdating=True, Message="正在恢复升级前的 CN-Link 和数据库")
+        if saved["snapshot"]:
+            self.compose("stop", timeout=120)
+            self.snapshot(saved, restore=True)
+        self.write_compose(saved["compose"])
+        run("docker", "tag", saved["image"], APP_IMAGE+saved["tag"])
+        self.restart("cn-link")
+        tag, info = self.running_app()
+        if tag != saved["tag"] or info["Image"] != saved["image"]:
+            raise RuntimeError("Previous image did not start")
+        self.pending.unlink()
+        self.publish(AppCurrent=tag, Failed=True, Message=f"升级未完成，已恢复 CN-Link {tag} 和原配置")
+
+    def update_app(self):
+        tag = self.s["AppLatest"]
+        old, info = self.running_app()
+        if not old or old != self.s["AppCurrent"] or not tag or version(tag) <= version(old) or latest(APP_REPO) != tag:
+            raise ValueError("版本已变化，请重新检查 CN-Link 更新")
+        text = (ROOT/"compose.yaml").read_text()
+        original = "    image: "+APP_IMAGE+old
+        if text.splitlines().count(original) != 1:
+            raise ValueError("当前 Compose 不匹配正式版安装配置，未改动服务")
+        volume = next((m["Name"] for m in info["Mounts"] if m["Destination"] == "/srv/data" and m["Type"] == "volume"), "")
+        if volume != self.project+"_state":
+            raise ValueError("无法确认原数据卷，未改动服务")
+        self.publish(Message=f"正在下载 CN-Link {tag}，当前服务继续运行")
+        run("docker", "pull", APP_IMAGE+tag, timeout=600)
+        expected = run("docker", "image", "inspect", "--format", "{{.Id}}", APP_IMAGE+tag)
+        if run("docker", "image", "inspect", "--format", '{{index .Config.Labels "org.opencontainers.image.version"}}', APP_IMAGE+tag) != tag:
+            raise ValueError("镜像版本与发行版不符，未改动服务")
+        run("docker", "tag", info["Image"], self.project+"-cn-link:rollback")
+        if self.backup.exists():
+            shutil.rmtree(self.backup)
+        self.backup.mkdir(mode=0o700)
+        saved = dict(compose=text, tag=old, image=info["Image"], volume=volume, snapshot=False)
+        def record():
+            tmp = self.pending.with_suffix(".tmp")
+            tmp.write_text(json.dumps(saved))
+            tmp.replace(self.pending)
+        record()
+        try:
+            self.publish(Message="正在停止转发并备份数据库")
+            self.compose("stop", timeout=120)
+            self.snapshot(saved)
+            saved["snapshot"] = True
+            record()
+            self.write_compose(text.replace(original+"\n", "    image: "+APP_IMAGE+tag+"\n", 1))
+            self.publish(Message=f"正在启动 CN-Link {tag} 并检查网关")
+            self.restart("cn-link")
+            actual, running = self.running_app()
+            if actual != tag or running["Image"] != expected:
+                raise RuntimeError("Unexpected running gateway")
+            self.pending.unlink()
+        except Exception:
+            try:
+                self.recover_app()
+            except Exception as exc:
+                raise ValueError("自动恢复未完成，已保留备份，请检查宿主机助手日志") from exc
+            raise ValueError(self.s["Message"])
+        self.publish(AppCurrent=tag)
+        return f"CN-Link 已升级至 {tag}，网关已就绪"
+
     def update_container(self, service):
         cid = self.compose("ps", "-q", service)
         image = run("docker", "inspect", "--format", "{{.Config.Image}}", cid)
@@ -163,6 +268,10 @@ class Worker:
         return "更新完成，网关已就绪"
 
     def execute(self, action):
+        if self.pending.exists():
+            raise ValueError("上次升级尚未恢复，请检查宿主机助手日志")
+        if action == "cn-link":
+            return self.update_app()
         if action == "check":
             return self.check()
         if action in ("packages", "mihomo"):
@@ -191,7 +300,7 @@ class Worker:
                 path = self.requests/action
                 if not path.is_dir():
                     continue
-                self.publish(Busy=True, Failed=False, Message="正在检查版本" if action == "check" else "正在准备更新")
+                self.publish(Busy=True, AppUpdating=action == "cn-link", Failed=False, Message="正在检查版本" if action == "check" else "正在准备更新")
                 path.rmdir()
                 try:
                     self.publish(Message=self.execute(action), Failed=False)
@@ -201,7 +310,7 @@ class Worker:
                     print(type(exc).__name__, flush=True)
                     self.publish(Message="任务失败，请检查宿主机更新助手日志及运行版本", Failed=True)
                 finally:
-                    self.publish(Busy=False)
+                    self.publish(Busy=False, AppUpdating=False)
             time.sleep(1)
 
 

@@ -252,7 +252,7 @@ function FeedFields({ feed: f }: { feed?: Feed }) {
 }
 function App() {
   const [state, setState] = useState<State | null>(),
-    [page, setPage] = useState(0),
+    [page, setPage] = useState(sessionStorage.getItem("appUpgrade") ? 3 : 0),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
@@ -280,7 +280,7 @@ function App() {
     const expire = () => {
       seq.current++;
       setState(null);
-      setPage(0);
+      setPage(sessionStorage.getItem("appUpgrade") ? 3 : 0);
       dialog();
       setOffline(false);
     };
@@ -322,6 +322,10 @@ function App() {
         window.dispatchEvent(new Event("expired"));
         return;
       }
+      if (op === "login" && sessionStorage.getItem("appUpgrade")) {
+        window.location.reload();
+        return;
+      }
       await reload();
       done?.(result.Value);
       if (msg) setNotice(msg);
@@ -345,7 +349,11 @@ function App() {
           {state === null ? (
             <form onSubmit={login}>
               <h1>登录家庭网关</h1>
-              <p>使用 CN-Link 管理员密码</p>
+              <p>
+                {sessionStorage.getItem("appUpgrade")
+                  ? "网关已重启，请用原密码登录查看升级结果。"
+                  : "使用 CN-Link 管理员密码"}
+              </p>
               <label className="field">
                 管理员密码
                 <input

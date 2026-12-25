@@ -26,6 +26,27 @@ ask() {
   fi
   [[ $reply == y || $reply == Y ]]
 }
+# Use only an already active firewall. Never enable one or change default policies.
+open_wireguard() {
+  local port=$1 iface zone status
+  if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    iface=$(ip -4 route show default | awk '/^default/ {for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}') || return 1
+    [[ -n $iface ]] || return 1
+    if ! zone=$(LC_ALL=C firewall-cmd --get-zone-of-interface="$iface"); then
+      [[ $zone == "no zone" ]] || return 1
+      zone=$(firewall-cmd --get-default-zone) || return 1
+    fi
+    [[ -n $zone && $zone != "no zone" ]] || return 1
+    firewall-cmd --zone="$zone" --add-port="$port/udp" || return 1
+    firewall-cmd --permanent --zone="$zone" --add-port="$port/udp" || return 1
+    echo "firewalld 已在 $zone 区域放行 $port/UDP。"
+  elif command -v ufw >/dev/null && status=$(LC_ALL=C ufw status) && [[ $status == "Status: active"* ]]; then
+    ufw allow proto udp from 0.0.0.0/0 to any port "$port" || return 1
+    echo "UFW 已放行 $port/UDP。"
+  else
+    echo "未检测到运行中的 UFW 或 firewalld。如有其他主机防火墙，请核对 $port/UDP。"
+  fi
+}
 if ! docker compose version >/dev/null 2>&1; then
   if ! command -v docker >/dev/null && command -v apt-get >/dev/null && ask "没有 Docker。通过系统 APT 安装 Docker 和 Compose？"; then
     apt-get update
@@ -57,7 +78,9 @@ base=$repo/download/$VERSION
 download() { curl --retry 3 -fsSL "$base/$1" -o "$tmp/$1"; }
 download compose.yaml
 download updater.py
+first_install=false
 if [[ ! -e .env ]]; then
+  first_install=true
   host=${WG_HOST:-}
   wg=${WG_PORT:-51820}
   web=${WEB_PORT:-8080}
@@ -65,9 +88,9 @@ if [[ ! -e .env ]]; then
   if $interactive; then
     read -r -p "VPS 公网 IPv4 或域名（可留空，之后在网页填写）[$host] " input </dev/tty
     host=${input:-$host}
-    read -r -p "WireGuard UDP 端口 [$wg] " input </dev/tty
+    read -r -p "WireGuard UDP 端口（回车用默认值）[$wg] " input </dev/tty
     wg=${input:-$wg}
-    read -r -p "本机管理端口 [$web] " input </dev/tty
+    read -r -p "后台 TCP 端口（仅本机，回车用默认值）[$web] " input </dev/tty
     web=${input:-$web}
     if [[ -z $password ]]; then
       IFS= read -rs -p "管理员密码（10–72 字节，回车自动生成）" password </dev/tty
@@ -113,6 +136,9 @@ for i in {1..45}; do
   sleep 2
 done
 $ready || die "网关未就绪，执行 cd $dir && docker compose logs --tail 30 cn-link 检查。"
+if $first_install && [[ ${CN_LINK_FIREWALL:-1} == 1 ]]; then
+  open_wireguard "$wg" || echo "未能完整配置主机防火墙，请手动核对 $wg/UDP。" >&2
+fi
 unit=/etc/systemd/system/cn-link-updater.service
 if [[ -d /run/systemd/system ]] && command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3,9))'; then
   if [[ -f $unit ]] && systemctl is-active --quiet cn-link-updater; then
@@ -137,7 +163,7 @@ SERVICE
 fi
 web=$(dc compose.yaml port cn-link 8080)
 port=$(dc compose.yaml port --protocol udp cn-link 51820)
-echo "CN-Link $VERSION 已就绪。请放行 UDP ${port##*:}，管理端口仅监听本机。"
+echo "CN-Link $VERSION 已就绪。云安全组请放行 ${port##*:}/UDP，后台 $web 仅监听本机。"
 echo "在自己的电脑执行 ssh -N -L 18080:$web user@你的VPS地址"
 echo "浏览器打开 http://127.0.0.1:18080 ，初始密码保存在 $dir/.env。"
 echo "先导入订阅并加入候选，再创建 VPN 客户端。"

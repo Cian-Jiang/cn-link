@@ -10,9 +10,9 @@ import (
 )
 
 type updateStatus struct {
-	Online, Busy, Failed                                             bool
-	Message, Latest, KernelPackage, KernelInstalled, KernelCandidate string
-	Checked                                                          int64
+	Online, Busy, Failed, AppUpdating                                                       bool
+	Message, Latest, AppLatest, AppCurrent, KernelPackage, KernelInstalled, KernelCandidate string
+	Checked                                                                                 int64
 }
 
 func updateState() updateStatus {
@@ -55,7 +55,7 @@ func components() object {
 			packages = append(packages, name+" "+version)
 		}
 	}
-	return object{"Update": updateState(), "Mihomo": mihomoVersion(), "Linux": read("/proc/sys/kernel/osrelease"), "WireGuard": read("/sys/module/wireguard/version"), "Alpine": read("/etc/alpine-release"), "Packages": packages}
+	return object{"AppVersion": os.Getenv("CN_LINK_VERSION"), "Update": updateState(), "Mihomo": mihomoVersion(), "Linux": read("/proc/sys/kernel/osrelease"), "WireGuard": read("/sys/module/wireguard/version"), "Alpine": read("/etc/alpine-release"), "Packages": packages}
 }
 
 var updateMu sync.Mutex
@@ -72,6 +72,10 @@ func queueUpdate(action, target string) error {
 	}
 	switch action {
 	case "check", "packages":
+	case "cn-link":
+		if target == "" || target != s.AppLatest || s.AppCurrent == "" || s.AppCurrent != os.Getenv("CN_LINK_VERSION") || s.AppCurrent == target {
+			return errors.New("请重新检查 CN-Link 版本")
+		}
 	case "mihomo":
 		if target == "" || target != s.Latest {
 			return errors.New("请重新检查 Mihomo 版本")
