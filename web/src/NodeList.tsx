@@ -1,8 +1,11 @@
 import { Details, attribution, checks, items } from "./Policy";
 import { useRef, useState } from "react";
+import { arrayMove } from "@dnd-kit/sortable";
 import {
   Activity,
   BookmarkPlus,
+  ChevronDown,
+  ChevronUp,
   PenLine,
   Check,
   Pause,
@@ -131,6 +134,105 @@ function describeRule(rule: NodeFilter, s: State) {
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+export type FilterGroup = {
+  id: string;
+  rank: number;
+  label: string;
+  rule: NodeFilter;
+};
+
+export function activeFilterGroups(s: State): FilterGroup[] {
+  let rank = 0;
+  return s.Filters.filter((r) => !r.Paused && r.Membership !== "in").map(
+    (rule) => {
+      const raw = rule.Name || describeRule(rule, s) || "全部节点";
+      const label = raw.length > 20 ? raw.slice(0, 20) + "…" : raw;
+      return { id: rule.ID, rank: ++rank, label, rule };
+    },
+  );
+}
+
+function ruleMatchesSource(r: NodeFilter, n: ListedNode): boolean {
+  if (r.Paused || r.Membership === "in") return false;
+  if (r.Feed && r.Feed !== n.feed) return false;
+  if (r.Protocol && r.Protocol !== n.Type) return false;
+  if (r.Provider && r.Provider !== n.Provider) return false;
+  const text = [n.Name, n.Original].join(" ").toLowerCase();
+  const exclude = keywordGroups(r.Exclude).flat();
+  if (exclude.some((term) => text.includes(term))) return false;
+  const include = keywordGroups(r.Query);
+  return (
+    !include.length ||
+    include.some((group) => group.every((term) => text.includes(term)))
+  );
+}
+
+function evaluateRule(
+  r: NodeFilter,
+  n: ListedNode,
+): { match: boolean; wait: boolean } {
+  let wait = false;
+  const h = n.Health;
+  const needsDelay = r.Max > 0 || r.Result === "ok" || r.Result === "failed";
+  if (r.Result === "untested" && h.Checked !== 0)
+    return { match: false, wait: false };
+  if (needsDelay) {
+    if (h.Checked === 0 || !h.Known) {
+      wait = true;
+    } else if (
+      r.Result === "failed"
+        ? h.Delay !== 0
+        : !(h.Delay > 0 && (r.Max === 0 || h.Delay <= r.Max))
+    ) {
+      return { match: false, wait: false };
+    }
+  }
+  const tcp = n.Checks[0],
+    udp = n.Checks[1];
+  if (r.Status && r.Status !== tcp.Status) {
+    if (tcp.Attempt === 0 || (!tcp.IP && r.Status === "valid")) {
+      wait = true;
+    } else {
+      return { match: false, wait: false };
+    }
+  }
+  if (r.Region) {
+    if (!tcp.Valid || !tcp.Code) {
+      wait = true;
+    } else if (
+      !(tcp.Code + " " + tcp.Region)
+        .toLowerCase()
+        .includes(r.Region.trim().toLowerCase())
+    ) {
+      return { match: false, wait: false };
+    }
+  }
+  const udpStat =
+    n.Type === "http" || n.UDP === false ? "no" : udp.Valid ? "yes" : "unknown";
+  if (r.UDP && r.UDP !== udpStat) {
+    if (r.UDP === "yes" && udpStat === "unknown") {
+      wait = true;
+    } else {
+      return { match: false, wait: false };
+    }
+  }
+  return { match: !wait, wait };
+}
+
+export function nodeFilterGroup(
+  n: ListedNode,
+  groups: FilterGroup[],
+): FilterGroup | null {
+  let waiting: FilterGroup | null = null;
+  for (const g of groups) {
+    if (!ruleMatchesSource(g.rule, n)) continue;
+    const { match, wait } = evaluateRule(g.rule, n);
+    if (match) return g;
+    if (wait && !waiting) waiting = g;
+  }
+  return waiting;
 }
 
 type Props = {
@@ -641,58 +743,98 @@ export function NodeList({
           <h3>
             已保存的筛选 <small>{s.Filters.length}</small>
           </h3>
-          {s.Filters.map((r) => (
-            <div key={r.ID} className="saved-rule">
-              <div className="grow">
-                <b>{r.Name || describeRule(r, s)}</b>
-                {r.Name && <p>{describeRule(r, s)}</p>}
-                <p>
-                  {r.Membership === "in"
-                    ? "仅供查看"
-                    : r.Paused
-                      ? "已暂停"
-                      : "自动加入新节点"}
-                </p>
-              </div>
-              <div className="tools">
-                <button disabled={!!editing} onClick={() => applyFilter(r)}>
-                  应用筛选
-                </button>
-                <button disabled={!!editing} onClick={() => startEdit(r)}>
-                  <PenLine />
-                  编辑
-                </button>
-                {r.Membership !== "in" && (
-                  <button
-                    onClick={() =>
-                      run(
-                        r.Paused ? "resume-filter" : "pause-filter",
-                        { ID: r.ID },
-                        r.Paused ? "已启用自动加入" : "已暂停，已有候选不变",
-                      )
-                    }
-                  >
-                    {r.Paused ? <Play /> : <Pause />}
-                    {r.Paused ? "启用" : "暂停"}
-                  </button>
-                )}
-                <button
-                  title="删除筛选，不移除已有候选"
-                  aria-label="删除筛选"
-                  disabled={editing?.id === r.ID}
-                  onClick={() =>
-                    run(
-                      "delete-filter",
-                      { ID: r.ID },
-                      "已删除筛选，已有候选不变",
-                    )
-                  }
-                >
-                  <Trash2 />
-                </button>
-              </div>
-            </div>
-          ))}
+          <p>
+            启用的筛选按从上到下的顺序作为“出口优先级”的分组梯队；新增与手动加入的候选都会插入对应分组末尾，未命中任何分组的放在最后。
+          </p>
+          {(() => {
+            const rankById = new Map(
+              activeFilterGroups(s).map((g) => [g.id, g.rank]),
+            );
+            const moveFilter = (from: number, to: number) =>
+              run(
+                "reorder-filters",
+                { Order: arrayMove(s.Filters.map((x) => x.ID), from, to) },
+                "筛选分组顺序已更新",
+              );
+            return s.Filters.map((r, idx) => {
+              const rank = rankById.get(r.ID);
+              return (
+                <div key={r.ID} className="saved-rule">
+                  <div className="grow">
+                    <b>
+                      {rank ? `组 #${rank} · ` : ""}
+                      {r.Name || describeRule(r, s)}
+                    </b>
+                    {r.Name && <p>{describeRule(r, s)}</p>}
+                    <p>
+                      {r.Membership === "in"
+                        ? "仅供查看（不参与分组）"
+                        : r.Paused
+                          ? "已暂停（不参与分组）"
+                          : `优先级分组 #${rank} · 自动加入新节点`}
+                    </p>
+                  </div>
+                  <div className="tools">
+                    <button
+                      type="button"
+                      title="提高分组优先级"
+                      aria-label="上移筛选分组"
+                      disabled={!!editing || idx === 0}
+                      onClick={() => void moveFilter(idx, idx - 1)}
+                    >
+                      <ChevronUp />
+                    </button>
+                    <button
+                      type="button"
+                      title="降低分组优先级"
+                      aria-label="下移筛选分组"
+                      disabled={!!editing || idx === s.Filters.length - 1}
+                      onClick={() => void moveFilter(idx, idx + 1)}
+                    >
+                      <ChevronDown />
+                    </button>
+                    <button disabled={!!editing} onClick={() => applyFilter(r)}>
+                      应用筛选
+                    </button>
+                    <button disabled={!!editing} onClick={() => startEdit(r)}>
+                      <PenLine />
+                      编辑
+                    </button>
+                    {r.Membership !== "in" && (
+                      <button
+                        onClick={() =>
+                          run(
+                            r.Paused ? "resume-filter" : "pause-filter",
+                            { ID: r.ID },
+                            r.Paused
+                              ? "已启用自动加入"
+                              : "已暂停，已有候选不变",
+                          )
+                        }
+                      >
+                        {r.Paused ? <Play /> : <Pause />}
+                        {r.Paused ? "启用" : "暂停"}
+                      </button>
+                    )}
+                    <button
+                      title="删除筛选，不移除已有候选"
+                      aria-label="删除筛选"
+                      disabled={editing?.id === r.ID}
+                      onClick={() =>
+                        run(
+                          "delete-filter",
+                          { ID: r.ID },
+                          "已删除筛选，已有候选不变",
+                        )
+                      }
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                </div>
+              );
+            });
+          })()}
         </div>
       )}
       {pending > 0 && (

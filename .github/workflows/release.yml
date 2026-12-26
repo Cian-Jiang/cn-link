@@ -119,9 +119,9 @@ jobs:
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
 
           **主要更新**
-          - **修复 UDP / STUN 检测**：STUN 探测改为在网关本地预先解析公网 IPv4（与 QUIC 检测一致），解决未选出口或出口阻断时 Mihomo 无法解析 STUN 域名导致 UDP 检测失败的问题，并增加国内 STUN 备用服务器（\`stun.miwifi.com:3478\`）。
-          - **“出口优先级”支持直接检测**：候选列表新增检测项目勾选、顶部“检测全部候选”按钮、每个候选行单独的“检测”按钮，以及已测 TCP / UDP / QUIC 地区摘要。
-          - **支持已有反向代理（1Panel / OpenResty / Nginx / Caddy）与稳定性优化**：包含三选一后台入口、端口占用预检、\`curl | bash\` 管道防截断加固、\`GITHUB_PROXY\` 更新检查回退与容器日志轮转。
+          - **已保存筛选作为优先级分组（梯队）**：已启用的筛选支持上移/下移调整分组优先级；订阅自动新增、待测检出及手动加入候选均自动插入对应分组末尾，未命中任何分组的排在最后。
+          - **出口优先级双模式可选重排与交互精简**：“出口优先级”显示节点所属分组标签，提供“仅按分组整理（组内保持人工顺序）”与“按分组与延迟重排”两个可选按钮；移除“设为首选”按钮，保留上移、下移与拖拽排序。
+          - **UDP / STUN 检测与候选检测**：保留此前对 STUN IPv4 预解析、国内备用 STUN、反代安装模式与 \`curl | bash\` 管道防截断的全部改进。
 
           详见[部署与反代配置说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)与[使用教程](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/user-guide.md)。
 

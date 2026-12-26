@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { NodeList, Delay, byDelay, type Run } from "./NodeList";
+import {
+  NodeList,
+  Delay,
+  byDelay,
+  activeFilterGroups,
+  nodeFilterGroup,
+  type Run,
+} from "./NodeList";
 import { DndContext, closestCenter } from "@dnd-kit/core";
 import {
   SortableContext,
@@ -13,6 +20,7 @@ import {
   ChevronDown,
   ChevronUp,
   GripVertical,
+  Layers,
   Plus,
   Upload,
   RefreshCw,
@@ -21,7 +29,6 @@ import {
   PenLine,
   ArrowDownUp,
   X,
-  ArrowUpToLine,
 } from "lucide-react";
 import { request, type Feed, type State, stamp, bytes } from "./api";
 import { checks, items, udpSummary } from "./Policy";
@@ -85,12 +92,27 @@ export function Nodes({
   );
   const byId = new Map(nodes.map((n) => [n.ID, n]));
   const orderNodes = s.Order.filter((id) => byId.has(id));
-  const bySpeed = [...orderNodes].sort((a, b) =>
-    byDelay(byId.get(a)!, byId.get(b)!),
+  const groups = activeFilterGroups(s);
+  const hasGroups = groups.length > 0;
+  const groupById = new Map(
+    nodes.map((n) => [n.ID, hasGroups ? nodeFilterGroup(n, groups) : null]),
   );
-  const canSort =
+  const groupRank = (id: string) =>
+    groupById.get(id)?.rank ?? Number.MAX_SAFE_INTEGER;
+  const byGroupOnly = [...orderNodes].sort(
+    (a, b) => groupRank(a) - groupRank(b),
+  );
+  const byGroupAndSpeed = [...orderNodes].sort((a, b) => {
+    const diff = groupRank(a) - groupRank(b);
+    return diff !== 0 ? diff : byDelay(byId.get(a)!, byId.get(b)!);
+  });
+  const canSortGroup =
+    hasGroups &&
     orderNodes.length === s.Order.length &&
-    bySpeed.some((id, i) => id !== s.Order[i]);
+    byGroupOnly.some((id, i) => id !== s.Order[i]);
+  const canSortSpeed =
+    orderNodes.length === s.Order.length &&
+    byGroupAndSpeed.some((id, i) => id !== s.Order[i]);
   const visible = expanded ? s.Order : s.Order.slice(0, 4);
   const order = (Order: string[]) => run("order", { Order }, "候选顺序已更新");
   const shift = (i: number, j: number) => order(arrayMove(s.Order, i, j));
@@ -298,14 +320,30 @@ export function Nodes({
                   检测全部候选 ({orderNodes.length})
                 </button>
               ))}
+            {hasGroups && s.Order.length > 1 && (
+              <button
+                type="button"
+                disabled={!canSortGroup}
+                title="按已启用的筛选分组顺序整理梯队，各组内部保持当前人工顺序，未分组排在最后"
+                onClick={() => order(byGroupOnly)}
+              >
+                <Layers />
+                仅按分组整理
+              </button>
+            )}
             {s.Order.length > 1 && (
               <button
-                disabled={!canSort}
-                title="按当前延迟从低到高更新优先级，仅调整这一次"
-                onClick={() => order(bySpeed)}
+                type="button"
+                disabled={!canSortSpeed}
+                title={
+                  hasGroups
+                    ? "先按筛选分组顺序排梯队，再在每个分组内部按当前延迟从低到高排序，仅调整这一次"
+                    : "按当前延迟从低到高更新优先级，仅调整这一次"
+                }
+                onClick={() => order(byGroupAndSpeed)}
               >
                 <ArrowDownUp />
-                按延迟重排候选
+                {hasGroups ? "按分组与延迟重排" : "按延迟重排候选"}
               </button>
             )}
           </div>
@@ -348,7 +386,9 @@ export function Nodes({
         )}
         {s.Order.length > 1 && (
           <p>
-            按延迟重排会立即更新出口优先级，只执行一次，不会自动追随延迟变化。
+            {hasGroups
+              ? "重排按钮仅在点击时执行一次，默认保持你的人工顺序；新加入的候选会自动插入对应分组末尾，未命中任何分组的放在最后。"
+              : "按延迟重排会立即更新出口优先级，只执行一次，不会自动追随延迟变化。"}
           </p>
         )}
         <DndContext
@@ -368,11 +408,17 @@ export function Nodes({
             {visible.map((id, i) => {
               const n = byId.get(id);
               if (!n) return null;
+              const g = groupById.get(id);
               return (
                 <SortRow id={id} key={id}>
                   <span className="num">{i + 1}</span>
                   <div className="grow">
-                    <b>{n.Name}</b>
+                    <b>{n.Name}</b>{" "}
+                    {hasGroups && (
+                      <span className="badge">
+                        {g ? `组 #${g.rank} · ${g.label}` : "未分组"}
+                      </span>
+                    )}
                     <p>
                       {n.source}
                       {n.Provider ? " · " + n.Provider : ""}{" "}
@@ -420,13 +466,7 @@ export function Nodes({
                       检测
                     </button>
                     <button
-                      title="设为首选"
-                      disabled={!i}
-                      onClick={() => shift(i, 0)}
-                    >
-                      <ArrowUpToLine />
-                    </button>
-                    <button
+                      type="button"
                       title="上移"
                       disabled={!i}
                       onClick={() => shift(i, i - 1)}
@@ -434,6 +474,7 @@ export function Nodes({
                       <ChevronUp />
                     </button>
                     <button
+                      type="button"
                       title="下移"
                       disabled={i === s.Order.length - 1}
                       onClick={() => shift(i, i + 1)}

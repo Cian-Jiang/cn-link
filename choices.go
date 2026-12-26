@@ -42,9 +42,12 @@ func (o Observation) valid(p Plan, at int64) bool {
 	return o.IP != "" && o.Success > 0 && (p.Lifetime == 0 || at-o.Success < p.Lifetime)
 }
 func (g *gateway) details(id string) [3]Detail {
+	return g.detailsFor(g.cfg, id)
+}
+func (g *gateway) detailsFor(c Config, id string) [3]Detail {
 	var out [3]Detail
-	for k, o := range g.cfg.Results[id] {
-		d := Detail{Observation: o, Place: g.geo.lookup(o.IP), Valid: o.valid(g.cfg.Settings.Plans[k], now())}
+	for k, o := range c.Results[id] {
+		d := Detail{Observation: o, Place: g.geo.lookup(o.IP), Valid: o.valid(c.Settings.Plans[k], now())}
 		if o.IP != "" && d.Code == "" && o.Error == "" {
 			d.Error = "DB-IP 未收录该 IP 的地区"
 			if g.geo.city == nil {

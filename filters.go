@@ -164,6 +164,25 @@ func (g *gateway) editFilter(c Config, op string, a Action) error {
 			r.ID = token(8)
 			c.Filters = append(c.Filters, r)
 		}
+	case "reorder-filters":
+		if len(a.Order) != len(c.Filters) {
+			return errors.New("筛选列表已变化，请刷新后重试")
+		}
+		byID := make(map[string]NodeFilter, len(c.Filters))
+		for _, r := range c.Filters {
+			byID[r.ID] = r
+		}
+		next := make([]NodeFilter, 0, len(a.Order))
+		seen := make(map[string]bool, len(a.Order))
+		for _, id := range a.Order {
+			r, ok := byID[id]
+			if !ok || seen[id] {
+				return errors.New("筛选列表已变化，请刷新后重试")
+			}
+			seen[id] = true
+			next = append(next, r)
+		}
+		c.Filters = next
 	case "pause-filter", "resume-filter", "delete-filter":
 		i := slices.IndexFunc(c.Filters, func(r NodeFilter) bool { return r.ID == a.ID })
 		if i < 0 {
@@ -226,6 +245,7 @@ func additions(old, updated Feed, rules []NodeFilter) (add []string, pending []p
 func (g *gateway) resolvePending() error {
 	c := g.cfg.clone()
 	changed := false
+	var added []string
 	nodes := c.nodes()
 	for i, f := range c.Feeds {
 		var waiting []pendingNode
@@ -237,7 +257,7 @@ func (g *gateway) resolvePending() error {
 			}
 			var remaining []string
 			add := false
-			d := g.details(n.ID)
+			d := g.detailsFor(c, n.ID)
 			for _, r := range c.Filters {
 				if !slices.Contains(p.Rules, r.ID) || !r.matchesSource(f, n) {
 					continue
@@ -252,7 +272,7 @@ func (g *gateway) resolvePending() error {
 				}
 			}
 			if add {
-				c.Order = append(c.Order, n.ID)
+				added = append(added, n.ID)
 				changed = true
 			} else if len(remaining) > 0 {
 				if len(remaining) != len(p.Rules) {
@@ -268,6 +288,9 @@ func (g *gateway) resolvePending() error {
 	if !changed {
 		return nil
 	}
+	if len(added) > 0 {
+		c.Order = g.insertCandidates(c, c.Order, added)
+	}
 	if count := len(c.Order) - len(g.cfg.Order); count > 0 {
 		if err := g.install(c); err != nil {
 			return err
@@ -276,6 +299,113 @@ func (g *gateway) resolvePending() error {
 		return nil
 	}
 	return g.save(c)
+}
+
+// filterGroupOf returns the 0-based index of the highest-priority active filter
+// matching node id, or len(c.Filters) when the node matches no active group.
+// Pass 1 picks the first confirmed match; Pass 2 falls back to an active filter
+// whose static source criteria match and is only waiting for check results.
+func filterGroupOf(c Config, id string, h Health, d [3]Detail) int {
+	ungrouped := len(c.Filters)
+	if ungrouped == 0 {
+		return 0
+	}
+	var feed Feed
+	var node Node
+	found := false
+	for _, f := range c.Feeds {
+		for _, n := range f.Nodes {
+			if n.ID == id {
+				feed, node, found = f, n, true
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+	if !found {
+		return ungrouped
+	}
+	waiting := ungrouped
+	for i, r := range c.Filters {
+		if !r.matchesSource(feed, node) {
+			continue
+		}
+		match, wait := r.evaluate(node, h, d[tcpCheck], d[udpCheck])
+		if match {
+			return i
+		}
+		if wait && waiting == ungrouped {
+			waiting = i
+		}
+	}
+	return waiting
+}
+
+func insertCandidatesByGroup(order, ids []string, ungrouped int, groupOf func(string) int) []string {
+	next := slices.Clone(order)
+	for _, id := range ids {
+		if slices.Contains(next, id) {
+			continue
+		}
+		g := groupOf(id)
+		if g >= ungrouped {
+			next = append(next, id)
+			continue
+		}
+		lastSame := -1
+		lastHigher := -1
+		firstLower := -1
+		for i, existing := range next {
+			eg := groupOf(existing)
+			if eg == g {
+				lastSame = i
+			} else if eg < g {
+				lastHigher = i
+			} else if firstLower < 0 {
+				firstLower = i
+			}
+		}
+		pos := len(next)
+		switch {
+		case lastSame >= 0:
+			pos = lastSame + 1
+		case firstLower >= 0:
+			if lastHigher >= 0 && lastHigher+1 > firstLower {
+				pos = lastHigher + 1
+			} else {
+				pos = firstLower
+			}
+		}
+		next = slices.Insert(next, pos, id)
+	}
+	return next
+}
+
+func (g *gateway) insertCandidates(c Config, order, ids []string) []string {
+	if len(ids) == 0 {
+		return slices.Clone(order)
+	}
+	if len(c.Filters) == 0 {
+		next := slices.Clone(order)
+		for _, id := range ids {
+			if !slices.Contains(next, id) {
+				next = append(next, id)
+			}
+		}
+		return next
+	}
+	cache := make(map[string]int, len(order)+len(ids))
+	groupOf := func(id string) int {
+		if idx, ok := cache[id]; ok {
+			return idx
+		}
+		idx := filterGroupOf(c, id, g.health[id], g.detailsFor(c, id))
+		cache[id] = idx
+		return idx
+	}
+	return insertCandidatesByGroup(order, ids, len(c.Filters), groupOf)
 }
 
 func udpStatus(n Node, d Detail) string {

@@ -456,7 +456,7 @@ func (g *gateway) refreshFrom(input Feed, content []byte, auto bool) error {
 			if idx >= 0 {
 				var pending []pendingNode
 				added, pending = additions(g.cfg.Feeds[idx], updated, c.Filters)
-				c.Order = append(c.Order, added...)
+				c.Order = g.insertCandidates(c, c.Order, added)
 				newFeed := &c.Feeds[idx]
 				newFeed.Pending = slices.DeleteFunc(slices.Clone(newFeed.Pending), func(p pendingNode) bool { _, ok := available[p.ID]; return !ok })
 				newFeed.Pending = append(newFeed.Pending, pending...)

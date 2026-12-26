@@ -253,3 +253,77 @@ func TestProviderFilterIndependentOfName(t *testing.T) {
 		t.Fatal("direct import without provider should match empty provider filter")
 	}
 }
+
+func TestInsertCandidatesByFilterPriority(t *testing.T) {
+	c := Config{
+		Feeds: []Feed{{
+			ID: "src",
+			Nodes: []Node{
+				{ID: "x1a", Name: "1.0X 上海", Proxy: object{"type": "vmess"}},
+				{ID: "x1b", Name: "1.0X 广州", Proxy: object{"type": "vmess"}},
+				{ID: "x1c", Name: "1.0X 深圳", Proxy: object{"type": "vmess"}},
+				{ID: "x5a", Name: "5.0X 上海", Proxy: object{"type": "vmess"}},
+				{ID: "x5b", Name: "5.0X 绍兴", Proxy: object{"type": "vmess"}},
+				{ID: "x5c", Name: "5.0X 北京", Proxy: object{"type": "vmess"}},
+				{ID: "other", Name: "2.0X 杭州", Proxy: object{"type": "vmess"}},
+			},
+		}},
+		Filters: []NodeFilter{
+			{ID: "f1", Name: "1.0X", Query: "1.0X"},
+			{ID: "f2", Name: "5.0X", Query: "5.0X"},
+			{ID: "fp", Name: "暂停组", Query: "2.0X", Paused: true},
+		},
+		Order: []string{"x1a", "x1b", "x5a", "x5b"},
+	}
+	g := &gateway{cfg: c, health: map[string]Health{}}
+
+	// Adding a new 1.0X node inserts at end of 1.0X group (index 2), before 5.0X.
+	got := g.insertCandidates(c, c.Order, []string{"x1c"})
+	want := []string{"x1a", "x1b", "x1c", "x5a", "x5b"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("insert 1.0X: got %v, want %v", got, want)
+	}
+
+	// Adding a new 5.0X node inserts at end of 5.0X group; ungrouped (or paused-only match) goes to very end.
+	got = g.insertCandidates(c, got, []string{"other", "x5c"})
+	want = []string{"x1a", "x1b", "x1c", "x5a", "x5b", "x5c", "other"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("insert ungrouped + 5.0X: got %v, want %v", got, want)
+	}
+
+	// When higher group is currently empty, new node in higher group inserts before lower group.
+	got = g.insertCandidates(c, []string{"x5a", "x5b"}, []string{"x1a"})
+	want = []string{"x1a", "x5a", "x5b"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("insert into empty top group: got %v, want %v", got, want)
+	}
+}
+
+func TestReorderFiltersValidation(t *testing.T) {
+	t.Setenv("ADMIN_PASSWORD", "test-password-123")
+	g, err := openGateway(t.TempDir() + "/gw.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.db.Close()
+	c := g.cfg.clone()
+	c.Filters = []NodeFilter{
+		{ID: "f1", Name: "1.0X", Query: "1.0X"},
+		{ID: "f2", Name: "5.0X", Query: "5.0X"},
+	}
+	if err := g.save(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.change("reorder-filters", Action{Order: []string{"f2", "f1"}}); err != nil {
+		t.Fatalf("reorder-filters failed: %v", err)
+	}
+	if g.cfg.Filters[0].ID != "f2" || g.cfg.Filters[1].ID != "f1" {
+		t.Fatalf("unexpected filter order: %+v", g.cfg.Filters)
+	}
+	if err := g.change("reorder-filters", Action{Order: []string{"f2", "f2"}}); err == nil {
+		t.Fatal("duplicate filter ID should be rejected")
+	}
+	if err := g.change("reorder-filters", Action{Order: []string{"f2"}}); err == nil {
+		t.Fatal("missing filter ID should be rejected")
+	}
+}

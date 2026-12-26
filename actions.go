@@ -74,6 +74,10 @@ func (g *gateway) install(c Config) error {
 // Merge the requested IDs into the current order under the gateway lock.
 // A bulk edit must not replace candidates outside the user's selection.
 func candidateOrder(c Config, op string, ids []string) ([]string, error) {
+	return candidateOrderWith(c, op, ids, nil)
+}
+
+func candidateOrderWith(c Config, op string, ids []string, insert func(order, added []string) []string) ([]string, error) {
 	all := c.nodes()
 	requested := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -87,13 +91,16 @@ func candidateOrder(c Config, op string, ids []string) ([]string, error) {
 		for _, id := range c.Order {
 			delete(requested, id)
 		}
-		order := slices.Clone(c.Order)
+		var toAdd []string
 		for _, id := range ids {
 			if requested[id] {
-				order = append(order, id)
+				toAdd = append(toAdd, id)
 			}
 		}
-		return order, nil
+		if insert != nil {
+			return insert(c.Order, toAdd), nil
+		}
+		return append(slices.Clone(c.Order), toAdd...), nil
 	case "remove-candidates":
 		return slices.DeleteFunc(slices.Clone(c.Order), func(id string) bool { return requested[id] }), nil
 	default:
@@ -193,10 +200,12 @@ func (g *gateway) change(op string, a Action) error {
 			}
 		}
 		return errors.New("节点已移除")
-	case "save-filter", "pause-filter", "resume-filter", "delete-filter":
+	case "save-filter", "reorder-filters", "pause-filter", "resume-filter", "delete-filter":
 		return g.editFilter(c, op, a)
 	case "order", "add-candidates", "remove-candidates":
-		next, err := candidateOrder(c, op, a.Order)
+		next, err := candidateOrderWith(c, op, a.Order, func(order, added []string) []string {
+			return g.insertCandidates(c, order, added)
+		})
 		if err != nil {
 			return err
 		}
