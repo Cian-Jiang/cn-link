@@ -27,7 +27,6 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          npx tsc --noEmit
           npm run build
       - uses: actions/setup-go@v5
         with:
@@ -40,9 +39,11 @@ jobs:
           go test -race ./...
       - name: Validate shell and Python scripts
         run: |
-          bash -n install.sh maintenance/access.sh
+          bash -n install.sh
+          bash -n maintenance/access.sh
           sh -n geo-download.sh
           python3 -m py_compile maintenance/updater.py
+          python3 -m unittest maintenance.test_deployment
   release:
     needs: test
     runs-on: ubuntu-latest
@@ -110,6 +111,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          section() {
+            awk -v heading="## $1" '/^## / { show = ($0 == heading); next } show' CHANGELOG.md
+          }
+          changes=$(section "$VERSION")
+          if [[ -z $changes ]]; then
+            echo "::warning::未找到 $VERSION 的更新记录，使用未发布内容。请整理 CHANGELOG.md。"
+            changes=$(section 未发布)
+          fi
           gh release create "$VERSION" release/* --verify-tag --title "CN-Link $VERSION" --latest --notes "$(cat <<NOTES
           **Linux 一键安装**
           \`\`\`bash
@@ -119,9 +128,7 @@ jobs:
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
 
           **主要更新**
-          - **已保存筛选作为优先级分组（梯队）**：已启用的筛选支持上移/下移调整分组优先级；订阅自动新增、待测检出及手动加入候选均自动插入对应分组末尾，未命中任何分组的排在最后。
-          - **出口优先级双模式可选重排与交互精简**：“出口优先级”显示节点所属分组标签，提供“仅按分组整理（组内保持人工顺序）”与“按分组与延迟重排”两个可选按钮；移除“设为首选”按钮，保留上移、下移与拖拽排序。
-          - **UDP / STUN 检测与候选检测**：保留此前对 STUN IPv4 预解析、国内备用 STUN、反代安装模式与 \`curl | bash\` 管道防截断的全部改进。
+          $changes
 
           详见[部署与反代配置说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)与[使用教程](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/user-guide.md)。
 

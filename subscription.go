@@ -296,6 +296,7 @@ func importNodes(feed string, proxies []map[string]any) ([]Node, int, int) {
 			skipped++
 			continue
 		}
+		original := name
 		if seen[name] {
 			base := name
 			for n := 2; ; n++ {
@@ -321,7 +322,7 @@ func importNodes(feed string, proxies []map[string]any) ([]Node, int, int) {
 		clean["name"] = id
 		clean["routing-mark"] = 7101
 		clean["ip-version"] = "ipv4"
-		nodes = append(nodes, Node{ID: id, Name: name, Proxy: clean})
+		nodes = append(nodes, Node{ID: id, Name: name, OriginalName: original, Proxy: clean})
 	}
 	return nodes, skipped, renamed
 }
@@ -330,8 +331,12 @@ func urlSafeName(name string) string { return fmt.Sprintf("%x", name) }
 // YAML integers become float64 in JSON-backed snapshots after a restart.
 // Compare the actual core wire representation to avoid restarting healthy flows.
 func sameConnection(a, b Node) bool {
-	a.Name, b.Name, a.Alias, b.Alias, a.Provider, b.Provider = "", "", "", "", "", ""
-	return sameNodes([]Node{a}, []Node{b})
+	if a.ID != b.ID {
+		return false
+	}
+	left, e1 := json.Marshal(a.Proxy)
+	right, e2 := json.Marshal(b.Proxy)
+	return e1 == nil && e2 == nil && bytes.Equal(left, right)
 }
 func sameNodes(a, b []Node) bool {
 	left, e1 := json.Marshal(a)
@@ -377,6 +382,11 @@ func (g *gateway) refreshFrom(input Feed, content []byte, auto bool) error {
 			return errors.New("订阅已删除")
 		}
 		f = g.cfg.Feeds[index]
+		// A queued download may outlive a schedule edit or a restore.
+		if auto && content == nil && (f.nextUpdate() == 0 || now() < f.nextUpdate()) {
+			g.mu.Unlock()
+			return nil
+		}
 		if f.local() != (content != nil) {
 			g.mu.Unlock()
 			return errors.New("来源类型不匹配，请为文件重新上传，或为在线订阅更新链接")
@@ -428,39 +438,30 @@ func (g *gateway) refreshFrom(input Feed, content []byte, auto bool) error {
 		prevErr = g.cfg.Feeds[idx].Error
 		prevNodes = g.cfg.Feeds[idx].Nodes
 	}
+	contentChanged := false
 	if err == nil {
+		var added []string
 		if idx < 0 {
+			idx = len(c.Feeds)
 			c.Feeds = append(c.Feeds, updated)
 		} else {
-			// Use the latest saved queue, not the snapshot from before the download.
-			previous := c.nodes()
-			for j, n := range updated.Nodes {
-				updated.Nodes[j].Alias = previous[n.ID].Alias
-			}
+			reconcileNodes(f.ID, prevNodes, updated.Nodes)
 			updated.Pending = c.Feeds[idx].Pending
+			var pending []pendingNode
+			added, pending = additions(c.Feeds[idx], updated, c.Filters)
+			updated.Pending = append(slices.Clone(updated.Pending), pending...)
 			c.Feeds[idx] = updated
 		}
-		if idx >= 0 && sameNodes(g.cfg.Feeds[idx].Nodes, updated.Nodes) {
+		changes := feedChanges(prevNodes, updated.Nodes, c.Order, added, g.active)
+		c.Feeds[idx].Changes = changes
+		contentChanged = len(changes.Added)+len(changes.Removed)+len(changes.Changed) > 0
+		if !contentChanged {
 			err = g.save(c)
 		} else {
-			var missing []string
 			available := c.nodes()
-			c.Order = slices.DeleteFunc(c.Order, func(k string) bool {
-				if _, ok := available[k]; ok {
-					return false
-				}
-				missing = append(missing, g.cfg.label(k))
-				return true
-			})
-			var added []string
-			if idx >= 0 {
-				var pending []pendingNode
-				added, pending = additions(g.cfg.Feeds[idx], updated, c.Filters)
-				c.Order = g.insertCandidates(c, c.Order, added)
-				newFeed := &c.Feeds[idx]
-				newFeed.Pending = slices.DeleteFunc(slices.Clone(newFeed.Pending), func(p pendingNode) bool { _, ok := available[p.ID]; return !ok })
-				newFeed.Pending = append(newFeed.Pending, pending...)
-			}
+			c.Order = slices.DeleteFunc(c.Order, func(id string) bool { _, ok := available[id]; return !ok })
+			c.Order = g.insertCandidates(c, c.Order, added)
+			c.Feeds[idx].Pending = slices.DeleteFunc(updated.Pending, func(p pendingNode) bool { _, ok := available[p.ID]; return !ok })
 			previous := g.cfg.nodes()
 			err = g.install(c)
 			if err == nil {
@@ -468,14 +469,14 @@ func (g *gateway) refreshFrom(input Feed, content []byte, auto bool) error {
 				if len(added) > 0 {
 					g.event(fmt.Sprintf("筛选匹配 · %s · 已追加 %d 个候选", f.Name, len(added)))
 				}
-				for _, name := range missing {
+				for _, name := range changes.Lost {
 					g.event("候选已失效 · " + name)
 				}
 			}
 		}
 	}
 	if err != nil {
-		if idx >= 0 {
+		if idx >= 0 && idx < len(g.cfg.Feeds) {
 			prev := g.cfg.clone()
 			prev.Feeds[idx].Error = err.Error()
 			prev.Feeds[idx].Attempt = now()
@@ -488,7 +489,6 @@ func (g *gateway) refreshFrom(input Feed, content []byte, auto bool) error {
 		}
 		return err
 	}
-	contentChanged := idx < 0 || !sameNodes(prevNodes, updated.Nodes)
 	action := "订阅已更新"
 	if f.local() {
 		action = "文件已导入"

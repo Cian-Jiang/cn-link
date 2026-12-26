@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import {
   request,
+  pageKeys,
   bytes,
   age,
   recent,
@@ -49,6 +50,8 @@ import {
 import { Policy, Details, udpSummary } from "./Policy";
 import { WebAccess } from "./WebAccess";
 import { Components } from "./Components";
+import { Backup } from "./Backup";
+import { DiagnosisPanel } from "./DiagnosisPanel";
 import { Nodes } from "./Nodes";
 import "./style.css";
 
@@ -224,7 +227,7 @@ function FeedFields({ feed: f }: { feed?: Feed }) {
           </p>
           {f && (
             <p>
-              同名节点保留原有优先级，缺少的节点移出候选。符合已启用筛选的新节点会追加到队尾。
+              同名节点保留原有优先级，缺少的节点移出候选。符合已启用筛选的新节点会加入对应组末尾。
             </p>
           )}
         </>
@@ -264,7 +267,8 @@ function App() {
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [modal, setModal] = useState<Modal>(),
-    [offline, setOffline] = useState(false);
+    [offline, setOffline] = useState(false),
+    [restored, setRestored] = useState("");
   const lock = useRef(false),
     seq = useRef(0),
     selectSeq = useRef(0);
@@ -273,44 +277,96 @@ function App() {
     setError("");
     setModal(m);
   }
-  async function reload() {
-    const i = ++seq.current;
-    try {
-      const next = await request("state");
-      if (i === seq.current) {
-        setState(next);
-        setOffline(false);
-      }
-    } catch {
-      if (i === seq.current) setOffline(true);
+  const requestedPage = useRef(page);
+  const inFlight = useRef<Promise<void> | null>(null);
+  const refreshAgain = useRef(false);
+  const stateRequest = useRef<AbortController | null>(null);
+  const nodesPage = useRef<State | null>(null);
+  const fastPoll = useRef(false);
+  function reload(): Promise<void> {
+    // Drop the old read. Everyone waiting gets the fresh one that follows.
+    if (inFlight.current) {
+      refreshAgain.current = true;
+      stateRequest.current?.abort();
+      return inFlight.current;
     }
+    async function load() {
+      do {
+        refreshAgain.current = false;
+        const key = pageKeys[requestedPage.current];
+        const i = seq.current;
+        const abort = new AbortController();
+        stateRequest.current = abort;
+        const timeout = window.setTimeout(() => abort.abort(), 30000);
+        try {
+          const next: State = await request(
+            "state?page=" + key,
+            undefined,
+            abort.signal,
+          );
+          if (
+            i !== seq.current ||
+            next.Page !== pageKeys[requestedPage.current]
+          )
+            continue;
+          if (next.Page === "nodes") nodesPage.current = next;
+          fastPoll.current =
+            next.Page === "settings" &&
+            (next.WebAccess.Busy || next.WebAccess.Changing);
+          setState(next);
+          setOffline(false);
+          setRestored("");
+        } catch {
+          if (i === seq.current && !refreshAgain.current) setOffline(true);
+        } finally {
+          clearTimeout(timeout);
+        }
+      } while (refreshAgain.current);
+      inFlight.current = null;
+    }
+    inFlight.current = load();
+    return inFlight.current;
   }
   useEffect(() => {
-    const expire = () => {
+    const expire = (e: Event) => {
+      const message = (e as CustomEvent<string>).detail;
+      if (message) setRestored(message);
       seq.current++;
+      refreshAgain.current = false;
+      stateRequest.current?.abort();
+      nodesPage.current = null;
       selectSeq.current++;
       setChoosing("");
       setNotice("");
       setState(null);
-      setPage(sessionStorage.getItem("appUpgrade") ? 3 : 0);
+      requestedPage.current = sessionStorage.getItem("appUpgrade") ? 3 : 0;
+      setPage(requestedPage.current);
       dialog();
       setOffline(false);
     };
     window.addEventListener("expired", expire);
-    void reload();
-    const timer = setInterval(() => {
+    return () => window.removeEventListener("expired", expire);
+  }, []);
+  useEffect(() => {
+    if (state === null) return;
+    let live = true;
+    let timer: number;
+    async function poll(first = false) {
       if (
-        !lock.current &&
-        document.visibilityState === "visible" &&
-        state !== null
+        first ||
+        (!lock.current &&
+          !inFlight.current &&
+          document.visibilityState === "visible")
       )
-        void reload();
-    }, 5000);
+        await reload();
+      if (live) timer = window.setTimeout(poll, fastPoll.current ? 1500 : 5000);
+    }
+    void poll(true);
     return () => {
-      clearInterval(timer);
-      window.removeEventListener("expired", expire);
+      live = false;
+      clearTimeout(timer);
     };
-  }, [state === null]);
+  }, [page, state === null]);
   useEffect(() => {
     if (!notice) return;
     const id = setTimeout(() => setNotice(""), 3400);
@@ -381,9 +437,10 @@ function App() {
             <form onSubmit={login}>
               <h1>登录家庭网关</h1>
               <p>
-                {sessionStorage.getItem("appUpgrade")
-                  ? "网关已重启，请用原密码登录查看升级结果。"
-                  : "使用 CN-Link 管理员密码"}
+                {restored ||
+                  (sessionStorage.getItem("appUpgrade")
+                    ? "网关已重启，请用原密码登录查看升级结果。"
+                    : "使用 CN-Link 管理员密码")}
               </p>
               <label className="field">
                 管理员密码
@@ -412,8 +469,12 @@ function App() {
     );
   const s = state,
     c = s.Settings;
-  const nodes = s.Feeds.flatMap((f) => f.Nodes);
-  const active = nodes.find((n) => n.ID === s.Active);
+  const nodes =
+    s.Page === "overview"
+      ? s.Feeds.flatMap((f) => f.Nodes.map((n) => ({ ...n, source: f.Name })))
+      : [];
+  const nodesByID = new Map(nodes.map((n) => [n.ID, n]));
+  const active = nodesByID.get(s.Active);
   const candidateIds = new Set(s.Order);
   const noMainland =
     c.Mainland &&
@@ -433,6 +494,7 @@ function App() {
         ? "已阻断"
         : active?.Name || "正在核对";
   const go = (i: number) => {
+    requestedPage.current = i;
     setPage(i);
     setError("");
     window.scrollTo(0, 0);
@@ -655,7 +717,12 @@ function App() {
           </div>
         )}
         <fieldset disabled={busy || offline}>
-          {page === 0 && (
+          {s.Page !== pageKeys[page] && (
+            <p role="status">
+              {offline ? "此页暂时无法加载，请重试" : "加载中…"}
+            </p>
+          )}
+          {page === 0 && s.Page === "overview" && (
             <>
               <section className="hero">
                 <div>
@@ -681,8 +748,34 @@ function App() {
                                 : "等待可用节点，未放行互联网流量。"}
                   </p>
                   <div className="tools">
+                    {!!s.Order.length && (
+                      <select
+                        aria-label="快速切换候选"
+                        className="quick-exit"
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) void selectExit(e.target.value);
+                        }}
+                      >
+                        <option value="">
+                          {choosing ? "正在确认，可改选" : "快速切换候选"}
+                        </option>
+                        {s.Order.map((id, index) => {
+                          const n = nodesByID.get(id);
+                          return (
+                            n && (
+                              <option key={id} value={id}>
+                                {index + 1}. {n.Name} · {n.source}
+                                {n.Provider ? " · " + n.Provider : ""}
+                                {id === s.Active ? " · 当前" : ""}
+                              </option>
+                            )
+                          );
+                        })}
+                      </select>
+                    )}
                     <button onClick={() => go(2)}>
-                      {s.Order.length ? "切换节点" : "配置节点"}
+                      {s.Order.length ? "管理候选" : "配置节点"}
                       <ChevronRight />
                     </button>
                     <button
@@ -724,6 +817,11 @@ function App() {
                     {c.Mainland ? "仅限中国大陆" : "不限地区"}
                   </span>
                 </header>
+                {s.LastSwitch?.At > 0 && (
+                  <p className="last-switch">
+                    上次切换 · {stamp(s.LastSwitch.At)} · {s.LastSwitch.Message}
+                  </p>
+                )}
                 {active && !blocked ? (
                   <>
                     <p>
@@ -774,6 +872,7 @@ function App() {
                   !!s.Feeds.length && !s.Feeds.some((f) => f.Error),
                 )}
               </section>
+              <DiagnosisPanel go={go} reload={reload} />
               <div className="split">
                 <section>
                   <header>
@@ -850,7 +949,7 @@ function App() {
               ))}
             </>
           )}
-          {page === 1 && (
+          {page === 1 && s.Page === "vpn" && (
             <>
               <section>
                 <header>
@@ -980,9 +1079,10 @@ function App() {
               </section>
             </>
           )}
-          {page === 2 && (
+          {nodesPage.current && (
             <Nodes
-              s={s}
+              active={page === 2 && s.Page === "nodes"}
+              s={nodesPage.current}
               run={run}
               reload={reload}
               select={selectExit}
@@ -1001,12 +1101,41 @@ function App() {
               }
             />
           )}
-          {page === 3 && (
+          {page === 3 && s.Page === "settings" && (
             <>
+              <div className="section-links" role="group" aria-label="设置导航">
+                {Object.entries({
+                  monitor: "连通性",
+                  targets: "检测网址",
+                  restrictions: "出口限制",
+                  plans: "定时检测",
+                  dns: "业务 DNS",
+                  geo: "地址库",
+                  access: "后台访问",
+                  updates: "组件更新",
+                  backup: "备份与恢复",
+                  admin: "管理员",
+                }).map(([id, title]) => (
+                  <button
+                    key={id}
+                    onClick={() => {
+                      const target = document.getElementById(id);
+                      if (target instanceof HTMLDetailsElement)
+                        target.open = true;
+                      target?.scrollIntoView({ block: "start" });
+                    }}
+                  >
+                    {title}
+                  </button>
+                ))}
+              </div>
               <Policy key={JSON.stringify(c)} s={s} run={run} reload={reload} />
               <WebAccess access={s.WebAccess} host={c.Host} reload={reload} />
               <Components />
-              <section>
+              <div id="backup">
+                <Backup />
+              </div>
+              <section id="admin">
                 <header>
                   <h2>管理员</h2>
                   <button

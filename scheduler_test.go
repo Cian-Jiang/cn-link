@@ -42,6 +42,8 @@ func (m *schedulerCore) RoundTrip(req *http.Request) (*http.Response, error) {
 		m.selected = v.Name
 	case req.Method == "GET" && req.URL.Path == "/connections":
 		body = `{"connections":[{"id":"biz","metadata":{"type":"Tun","network":"udp","destinationPort":"443"}},{"id":"dns","metadata":{"type":"Tun","network":"udp","destinationPort":"53"}},{"id":"tcp","metadata":{"type":"Tun","network":"tcp","destinationPort":"443"}},{"id":"check","metadata":{"type":"Socks5","network":"udp","destinationPort":"443"}}]}`
+	case req.Method == "GET" && strings.HasPrefix(req.URL.Path, "/proxies/") && req.URL.Path != "/proxies/"+group:
+		body = probeHistory("https://probe.example/", true, 5, time.Now())
 	case req.Method == "GET":
 		body = fmt.Sprintf(`{"now":%q}`, m.selected)
 	case req.Method == "DELETE":
@@ -888,5 +890,359 @@ func TestStrictNoImplicitBatchOrBusyRetries(t *testing.T) {
 	}
 	if !slices.Equal(log.calls, []string{"a/tcp", "a/tcp"}) {
 		t.Fatal(log.calls)
+	}
+}
+
+func TestUDPPreferRejectsFailedStandbyOnIdleTick(t *testing.T) {
+	freezeClock(t)
+	g, m, _ := mainlandReady(t)
+	g.cfg.Settings.Monitor = true
+	g.cfg.Settings.Failover = true
+	m.failed["b"] = true
+	g.round(false)
+	g.round(false)
+	if g.active != "a" || !g.udpBlocked || !slices.Equal(m.calls, []string{"a", "b"}) {
+		t.Fatal(g.active, g.udpBlocked, m.calls)
+	}
+}
+func TestBulkOutageStaysRejectedUntilScheduledCheck(t *testing.T) {
+	freezeClock(t)
+	g, m, _ := mainlandReady(t)
+	g.cfg.Settings.Bulk = true
+	g.cfg.Settings.Failover = true
+	g.cfg.Settings.UDPMode = "block"
+	m.failed["a"] = true
+	m.failed["b"] = true
+	for i := 0; i < 2; i++ {
+		g.lastBulk = time.Time{}
+		g.round(false)
+		waitForScheduledChecks(t, g)
+	}
+	g.round(false)
+	if g.active != reject {
+		t.Error("failed route reactivated on idle tick")
+	}
+}
+func TestFailedStandbyNeedsTwoGoodRounds(t *testing.T) {
+	freezeClock(t)
+	g, m, _ := mainlandReady(t)
+	g.cfg.Settings.Monitor = true
+	g.cfg.Settings.Failover = true
+	g.cfg.Settings.UDPMode = "block"
+	m.failed["a"] = true
+	m.failed["b"] = true
+	for i := 0; i < 4; i++ {
+		if i == 3 {
+			m.failed["b"] = false
+		}
+		g.lastProbe = time.Time{}
+		g.round(false)
+	}
+	if g.active != "REJECT" {
+		t.Fatal("standby readmitted on first good sample after two failures")
+	}
+	g.lastProbe = time.Time{}
+	g.round(false)
+	if g.active != "b" {
+		t.Fatal("standby did not recover", g.health["b"])
+	}
+}
+
+func stubInstall(t *testing.T, g *gateway) {
+	t.Helper()
+	old := installCore
+	installCore = func(Config) error { return selectNode(reject, true) }
+	g.wgOK = true
+	t.Cleanup(func() { installCore = old })
+}
+
+func bulkGateway(t *testing.T, strict bool) (*gateway, *schedulerCore) {
+	t.Helper()
+	g, m, _ := mainlandReady(t)
+	stubInstall(t, g)
+	s := &g.cfg.Settings
+	s.Mainland, s.Bulk, s.Failover, s.UDPMode = strict, true, true, "block"
+	g.cfg.Order = []string{"a", "b", "c"}
+	for _, id := range g.cfg.Order {
+		g.cfg.Results[id] = Results{cn("203.0.113.10"), cn("203.0.113.10"), {}}
+	}
+	return g, m
+}
+
+func runBulk(t *testing.T, g *gateway) {
+	t.Helper()
+	g.lastBulk = time.Time{}
+	g.round(false)
+	waitForScheduledChecks(t, g)
+}
+
+// blockDelay holds latency requests until release is closed.
+func blockDelay(t *testing.T, m http.RoundTripper) (started, release chan struct{}) {
+	t.Helper()
+	started, release = make(chan struct{}, 64), make(chan struct{})
+	old := coreHTTP
+	coreHTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/delay") {
+			started <- struct{}{}
+			<-release
+		}
+		return m.RoundTrip(r)
+	})}
+	t.Cleanup(func() { coreHTTP = old })
+	return started, release
+}
+
+func TestBulkOnlyUsesHealthyCandidateAfterRemoval(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		for _, healthy := range []bool{true, false} {
+			g, m := bulkGateway(t, strict)
+			m.failed["a"], m.failed["c"] = true, !healthy
+			runBulk(t, g)
+			runBulk(t, g)
+			if g.active != "b" {
+				t.Fatal("setup", g.active)
+			}
+			if err := g.change("remove-candidates", Action{Order: []string{"b"}}); err != nil {
+				t.Fatal(err)
+			}
+			g.lastBulk = clock()
+			m.calls = nil
+			g.round(true)
+			want := reject
+			if healthy {
+				want = "c"
+			}
+			if g.active != want || len(m.calls) != 0 {
+				t.Fatal(strict, healthy, g.active, m.calls)
+			}
+		}
+	}
+}
+
+func TestBulkOnlyConfirmsStandbyRegionOnce(t *testing.T) {
+	for _, good := range []bool{true, false} {
+		g, m, log := mainlandReady(t)
+		s := &g.cfg.Settings
+		s.Bulk, s.Failover, s.OnUseUDP, s.UDPMode = true, true, false, "block"
+		g.active, m.selected = reject, reject
+		g.lastBulk = clock()
+		g.health["a"] = Health{}.sample(0, true).sample(0, true)
+		g.health["b"] = Health{}.sample(5, true)
+		g.cfg.Results["b"] = Results{}
+		want := reject
+		if good {
+			log.next["b/tcp"] = []Observation{cn("203.0.113.20")}
+			want = "b"
+		}
+		for range 3 {
+			g.round(false)
+		}
+		if g.active != want || !slices.Equal(log.calls, []string{"b/tcp"}) {
+			t.Fatal(good, g.active, log.calls)
+		}
+	}
+}
+
+func TestReloadKeepsWorkingExitInBulkOnly(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		for _, state := range []string{"unknown", "failover off", "failed"} {
+			for _, viaOffline := range []bool{false, true} {
+				g, _ := bulkGateway(t, strict)
+				g.cfg.Order = []string{"a"}
+				g.lastBulk = clock()
+				down := Health{}.sample(0, true).sample(0, true)
+				switch state {
+				case "unknown":
+					g.health["a"] = Health{}.sample(5, true).sample(0, false)
+				case "failover off":
+					g.cfg.Settings.Failover = false
+					g.health["a"] = down
+				case "failed":
+					// The round has judged it, but has not applied the switch yet.
+					g.health["a"] = down
+				}
+				if viaOffline {
+					// A failed load goes offline, then the maintenance loop reloads.
+					g.offline(io.ErrUnexpectedEOF)
+					g.running = true
+					g.resetStreaks()
+				}
+				// The second reload arrives before the exit has resumed.
+				for _, op := range []string{"add-candidates", "remove-candidates"} {
+					if err := g.change(op, Action{Order: []string{"d"}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				g.round(true)
+				want := "a"
+				if state == "failed" {
+					want = reject
+				}
+				if g.active != want {
+					t.Fatal(strict, state, viaOffline, g.active, g.health["a"])
+				}
+			}
+		}
+	}
+}
+
+func TestStoppedExitStaysStoppedAcrossReloads(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		g, m := bulkGateway(t, strict)
+		m.failed["a"], m.failed["b"], m.failed["c"] = true, true, true
+		runBulk(t, g)
+		runBulk(t, g)
+		if g.active != reject {
+			t.Fatal("setup", g.active)
+		}
+		g.offline(io.ErrUnexpectedEOF)
+		g.running = true
+		g.resetStreaks()
+		for _, op := range []string{"add-candidates", "remove-candidates"} {
+			if err := g.change(op, Action{Order: []string{"d"}}); err != nil {
+				t.Fatal(err)
+			}
+			g.lastBulk = clock()
+			g.round(true)
+			if g.active != reject {
+				t.Fatal("reload revived a failed line", strict, op, g.active)
+			}
+		}
+	}
+}
+
+func TestInterruptedBulkRunsAgain(t *testing.T) {
+	at := freezeClock(t)
+	for _, reload := range []bool{true, false} {
+		g, m := bulkGateway(t, false)
+		started, release := blockDelay(t, m)
+		done := make(chan struct{})
+		g.lastBulk = time.Time{}
+		go func() { g.round(false); close(done) }()
+		waitStarted(t, started)
+		var err error
+		if reload {
+			err = g.change("add-candidates", Action{Order: []string{"d"}})
+		} else {
+			err = g.change("order", Action{Order: []string{"a", "c", "b"}})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		<-done
+		m.calls = nil
+		g.round(false)
+		waitForScheduledChecks(t, g)
+		if !reload {
+			if len(m.calls) != 0 {
+				t.Fatal("reorder restarted the bulk check at once", m.calls)
+			}
+			*at = at.Add(time.Duration(g.cfg.Settings.Interval) * time.Second)
+			g.round(false)
+			waitForScheduledChecks(t, g)
+		}
+		if len(m.calls) != len(g.cfg.Order) {
+			t.Fatal("bulk check was not redone", reload, m.calls)
+		}
+		m.calls = nil
+		*at = at.Add(time.Minute)
+		g.round(false)
+		waitForScheduledChecks(t, g)
+		if len(m.calls) != 0 {
+			t.Fatal("completed bulk check repeated", m.calls)
+		}
+	}
+}
+
+func TestInterruptedBackgroundBulkRunsAgain(t *testing.T) {
+	g, m := bulkGateway(t, false)
+	started, release := blockDelay(t, roundTripFunc(m.RoundTrip))
+	g.lastBulk = time.Time{}
+	go func() { release <- struct{}{} }() // let the current exit finish
+	g.round(false)
+	waitStarted(t, started)
+	waitStarted(t, started)
+	if err := g.change("add-candidates", Action{Order: []string{"d"}}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	waitForScheduledChecks(t, g)
+	if !g.lastBulk.IsZero() {
+		t.Fatal("lost background results wait a whole period", g.lastBulk)
+	}
+}
+
+func TestBackgroundSuccessCountsTowardsRecovery(t *testing.T) {
+	g, m := bulkGateway(t, true)
+	g.cfg.Order = []string{"b", "a"}
+	g.active, g.cfg.Last, m.selected = "b", "b", "b"
+	m.failed["b"] = true
+	runBulk(t, g)
+	runBulk(t, g)
+	m.failed["b"] = false
+	runBulk(t, g)
+	if g.active != "a" || g.health["b"].State != "recovering" {
+		t.Fatal(g.active, g.health["b"])
+	}
+	runBulk(t, g)
+	m.failed["a"] = true
+	runBulk(t, g)
+	runBulk(t, g)
+	if g.active != "b" {
+		t.Fatal("recovered standby rejected", g.active, g.health["b"])
+	}
+}
+
+func TestSharedSuccessCountsOnce(t *testing.T) {
+	g, m := schedulerGateway(t)
+	g.health["b"] = Health{}.sample(0, true).sample(0, true)
+	started, release := blockDelay(t, m)
+	done := make(chan struct{}, 2)
+	for _, foreground := range []bool{false, true} {
+		go func() {
+			g.scheduledCheck("b", g.revision, g.cfg.Settings.Probes, foreground)
+			done <- struct{}{}
+		}()
+	}
+	waitStarted(t, started)
+	time.Sleep(50 * time.Millisecond) // the second job joins the open request
+	close(release)
+	<-done
+	<-done
+	if h := g.health["b"]; len(m.calls) != 1 || h.State != "recovering" || h.Success != 1 {
+		t.Fatal(m.calls, h)
+	}
+}
+
+func TestLastSwitchKeepsReason(t *testing.T) {
+	g, _, _ := mainlandReady(t)
+	stubInstall(t, g)
+	g.cfg.Settings.OnUse, g.cfg.Settings.UDPMode = false, "block"
+	if err := g.use("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.change("add-candidates", Action{Order: []string{"c"}}); err != nil {
+		t.Fatal(err)
+	}
+	g.round(true)
+	if g.active != "b" || !strings.HasPrefix(g.lastSwitch.Message, "手动选择出口") || !strings.Contains(g.events[0].Message, "恢复出口") {
+		t.Fatal(g.active, g.lastSwitch, g.events[0])
+	}
+	for want, change := range map[string]func(){
+		"当前出口在境外":            func() { g.cfg.Results["b"] = Results{{IP: "198.51.100.10", Success: now()}} },
+		"当前出口缺少有效的大陆 TCP 结果": func() { g.cfg.Results["b"] = Results{} },
+		"当前出口已不在候选":          func() { g.cfg.Order = []string{"a"} },
+	} {
+		g.cfg.Order = []string{"a", "b"}
+		g.cfg.Results["b"] = Results{cn("203.0.113.20")}
+		if err := g.use("b"); err != nil {
+			t.Fatal(err)
+		}
+		change()
+		g.restrictLocked()
+		if g.active != reject || !strings.HasPrefix(g.lastSwitch.Message, want) {
+			t.Fatal(want, g.active, g.lastSwitch)
+		}
 	}
 }

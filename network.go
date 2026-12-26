@@ -170,9 +170,30 @@ func syncDevice(c Config) error {
 			return err
 		}
 	}
-	k, err := wgtypes.ParseKey(c.ServerKey)
+	cfg, desired, err := wireguardConfig(c)
 	if err != nil {
 		return err
+	}
+	for _, p := range dev.Peers {
+		if _, ok := desired[p.PublicKey]; !ok {
+			cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+		}
+	}
+	for pub, a := range desired {
+		_, n, _ := net.ParseCIDR(a + "/32")
+		cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: pub, PresharedKey: &wgtypes.Key{}, ReplaceAllowedIPs: true, AllowedIPs: []net.IPNet{*n}})
+	}
+	if err = cl.ConfigureDevice("wg0", cfg); err != nil {
+		return err
+	}
+	_, err = checkWireguard(c)
+	return err
+}
+
+func wireguardConfig(c Config) (wgtypes.Config, map[wgtypes.Key]string, error) {
+	k, err := wgtypes.ParseKey(c.ServerKey)
+	if err != nil {
+		return wgtypes.Config{}, nil, err
 	}
 	port := 51820
 	cfg := wgtypes.Config{PrivateKey: &k, ListenPort: &port}
@@ -183,32 +204,66 @@ func syncDevice(c Config) error {
 		}
 		pk, err := wgtypes.ParseKey(p.Key)
 		if err != nil {
-			return err
+			return wgtypes.Config{}, nil, err
 		}
 		desired[pk.PublicKey()] = addr(c.Settings.Subnet, p.Address)
 	}
-	for _, p := range dev.Peers {
-		if _, ok := desired[p.PublicKey]; !ok {
-			cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+	return cfg, desired, nil
+}
+
+var checkWireguard = readWireguard
+
+func readWireguard(c Config) (*wgtypes.Device, error) {
+	iface, err := net.InterfaceByName("wg0")
+	if err != nil {
+		return nil, err
+	}
+	addresses, err := iface.Addrs()
+	if err != nil {
+		return nil, err
+	}
+	cl, err := wgctrl.New()
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	dev, err := cl.Device("wg0")
+	if err != nil {
+		return nil, err
+	}
+	return dev, validateWireguard(c, iface, addresses, dev)
+}
+
+func validateWireguard(c Config, iface *net.Interface, addresses []net.Addr, dev *wgtypes.Device) error {
+	if iface.Flags&net.FlagUp == 0 || iface.MTU != 1380 {
+		return errors.New("WireGuard 接口状态或 MTU 不一致")
+	}
+	want := addr(c.Settings.Subnet, 1) + "/24"
+	found := false
+	for _, a := range addresses {
+		if prefix, err := netip.ParsePrefix(a.String()); err == nil && prefix.Addr().Is4() {
+			if a.String() != want {
+				return errors.New("WireGuard 地址不一致")
+			}
+			found = true
 		}
 	}
-	for pub, a := range desired {
-		_, n, _ := net.ParseCIDR(a + "/32")
-		cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: []net.IPNet{*n}})
+	if !found {
+		return errors.New("缺少 WireGuard 地址")
 	}
-	if err = cl.ConfigureDevice("wg0", cfg); err != nil {
-		return err
-	}
-	after, err := cl.Device("wg0")
+	cfg, desired, err := wireguardConfig(c)
 	if err != nil {
 		return err
 	}
-	if after.PublicKey != k.PublicKey() || after.ListenPort != port || len(after.Peers) != len(desired) {
-		return errors.New("WireGuard 状态不一致")
+	if dev.PublicKey != cfg.PrivateKey.PublicKey() || dev.ListenPort != *cfg.ListenPort {
+		return errors.New("WireGuard 公钥或监听端口不一致")
 	}
-	for _, p := range after.Peers {
-		if len(p.AllowedIPs) != 1 || p.AllowedIPs[0].String() != desired[p.PublicKey]+"/32" {
-			return errors.New("客户端地址未生效")
+	if len(dev.Peers) != len(desired) {
+		return errors.New("WireGuard 客户端数量不一致")
+	}
+	for _, p := range dev.Peers {
+		if len(p.AllowedIPs) != 1 || p.AllowedIPs[0].String() != desired[p.PublicKey]+"/32" || p.PresharedKey != (wgtypes.Key{}) {
+			return errors.New("WireGuard 客户端密钥或地址不一致")
 		}
 	}
 	return nil
@@ -244,13 +299,11 @@ type PeerView struct {
 func peers(c Config) ([]PeerView, bool) {
 	stats := map[string]wgtypes.Peer{}
 	ok := false
-	if cl, err := wgctrl.New(); err == nil {
-		defer cl.Close()
-		if dev, err := cl.Device("wg0"); err == nil {
-			ok = dev.ListenPort == 51820
-			for _, p := range dev.Peers {
-				stats[p.PublicKey.String()] = p
-			}
+	dev, err := checkWireguard(c)
+	if dev != nil {
+		ok = err == nil
+		for _, p := range dev.Peers {
+			stats[p.PublicKey.String()] = p
 		}
 	}
 	out := []PeerView{}

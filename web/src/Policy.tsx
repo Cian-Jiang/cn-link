@@ -269,7 +269,7 @@ export function Policy({
           );
         }}
       >
-        <h3>连通性和故障切换</h3>
+        <h3 id="monitor">连通性和故障切换</h3>
         <div className="setting-line">
           <Toggle
             label="自动检测当前节点"
@@ -320,11 +320,11 @@ export function Policy({
         <p>
           关闭当前和批量检测后，不会按连通性自动切换。优先节点恢复检查单独执行。
         </p>
-        <details>
+        <details id="targets">
           <summary>HTTPS 检测目标</summary>
           <ProbeTargets s={s} />
         </details>
-        <h3>出口限制</h3>
+        <h3 id="restrictions">出口限制</h3>
         <Toggle
           label="仅允许中国大陆出口"
           value={c.Mainland}
@@ -436,7 +436,7 @@ export function Policy({
           开启后视频或通话可能短暂中断。撤销授权时始终清理。仅允许 ping
           隧道网关。
         </p>
-        <details>
+        <details id="plans">
           <summary>
             出口检测周期与有效期 · {c.Plans.filter((p) => p.Enabled).length}{" "}
             项定时检测
@@ -531,7 +531,7 @@ export function Policy({
             </div>
           ))}
         </details>
-        <details>
+        <details id="dns">
           <summary>业务 DNS · {c.DNS.length} 个</summary>
           <p>
             通过所选节点解析。填写公网 IP、udp://、tls:// 或 https://
@@ -585,7 +585,7 @@ export function Policy({
             </button>
           </div>
         </details>
-        <details>
+        <details id="geo">
           <summary>IP 归属地数据库 · {s.Geo.Version || "暂无数据"}</summary>
           <p>
             {attribution} · 更新于 {stamp(s.Geo.Updated)} ·

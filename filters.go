@@ -301,34 +301,11 @@ func (g *gateway) resolvePending() error {
 	return g.save(c)
 }
 
-// filterGroupOf returns the 0-based index of the highest-priority active filter
-// matching node id, or len(c.Filters) when the node matches no active group.
-// Pass 1 picks the first confirmed match; Pass 2 falls back to an active filter
-// whose static source criteria match and is only waiting for check results.
-func filterGroupOf(c Config, id string, h Health, d [3]Detail) int {
-	ungrouped := len(c.Filters)
-	if ungrouped == 0 {
-		return 0
-	}
-	var feed Feed
-	var node Node
-	found := false
-	for _, f := range c.Feeds {
-		for _, n := range f.Nodes {
-			if n.ID == id {
-				feed, node, found = f, n, true
-				break
-			}
-		}
-		if found {
-			break
-		}
-	}
-	if !found {
-		return ungrouped
-	}
+// Confirmed matches take priority over rules that still need evidence.
+func filterGroupOf(rules []NodeFilter, feed Feed, node Node, h Health, d [3]Detail) int {
+	ungrouped := len(rules)
 	waiting := ungrouped
-	for i, r := range c.Filters {
+	for i, r := range rules {
 		if !r.matchesSource(feed, node) {
 			continue
 		}
@@ -396,12 +373,26 @@ func (g *gateway) insertCandidates(c Config, order, ids []string) []string {
 		}
 		return next
 	}
+	type source struct {
+		feed Feed
+		node Node
+	}
+	sources := map[string]source{}
+	for _, f := range c.Feeds {
+		for _, n := range f.Nodes {
+			sources[n.ID] = source{f, n}
+		}
+	}
 	cache := make(map[string]int, len(order)+len(ids))
 	groupOf := func(id string) int {
 		if idx, ok := cache[id]; ok {
 			return idx
 		}
-		idx := filterGroupOf(c, id, g.health[id], g.detailsFor(c, id))
+		src, ok := sources[id]
+		if !ok {
+			return len(c.Filters)
+		}
+		idx := filterGroupOf(c.Filters, src.feed, src.node, g.health[id], g.detailsFor(c, id))
 		cache[id] = idx
 		return idx
 	}

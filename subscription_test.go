@@ -157,7 +157,10 @@ func TestSavedProviderFilterReloadAndAppend(t *testing.T) {
 		t.Fatalf("candidate order changed: %v", order)
 	}
 
-	status := g.status()
+	status, err := g.status("nodes")
+	if err != nil {
+		t.Fatal(err)
+	}
 	feeds := status["Feeds"].([]object)
 	found := false
 	for _, n := range feeds[0]["Nodes"].([]object) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 )
 
 var kinds = []string{"tcp", "udp", "quic"}
@@ -13,8 +14,8 @@ var errNoIP = errors.New("未取得出口 IP，检测服务或代理线路可能
 var errNoRegion = errors.New("已取得出口 IP，DB-IP 未能确认地区")
 var errCoreCheck = errors.New("代理内核无法切换或确认检测节点")
 var errInspectStale = errors.New("检测取消，节点或结果已变化")
-var errInspectInterrupted = errors.New("检测中断，无法确认实际经过的代理")
-var errInspectStopped = errors.New("检测取消，节点配置已变化或网关未就绪")
+var errInspectInterrupted = errors.New("代理已中断或重新加载，请重试检测")
+var errInspectStopped = errors.New("网关未就绪，请稍后重试检测")
 
 const (
 	srcAdd uint8 = 1 << iota
@@ -38,8 +39,9 @@ var queryExit = [3]func() (string, error){
 // Index zero is latency, followed by TCP, UDP and QUIC. The gateway lock
 // protects generations and queued sources. Entries are local to one gateway.
 type checkBook struct {
-	path    uint64
-	cleared map[string][4]uint64
+	path, restoredPath uint64
+	cleared            map[string][4]uint64
+	paused             string // exit closed by a reload, until the next switch
 }
 
 type inspectTicket struct {
@@ -92,8 +94,13 @@ func (g *gateway) applicableLocked(id string, item int, sources uint8) uint8 {
 	}
 	if item > 0 && sources&srcPlan != 0 {
 		p := s.Plans[item-1]
+		// Right after a reload the exit is closed until the last choice resumes.
+		inUse := g.active
+		if inUse == reject {
+			inUse = g.cfg.Last
+		}
 		if !p.Enabled || !slices.Contains(g.cfg.Order, id) ||
-			p.Scope == "active" && id != g.active ||
+			p.Scope == "active" && id != inUse ||
 			p.Scope == "missing" && g.cfg.Results[id][item-1].valid(p, now()) {
 			sources &^= srcPlan
 		}
@@ -141,17 +148,23 @@ func (g *gateway) inspectStillValid(id string, k int, ticket inspectTicket) erro
 	return nil
 }
 
-func (g *gateway) inspect(id string, k int, _ uint64) error {
+func (g *gateway) inspect(id string, k int, rev uint64) error {
 	g.mu.Lock()
-	gen := g.diagnostic.cleared[id][k+1]
+	// Check the caller's snapshot only at dispatch. Once started, an alias
+	// edit or another manual selection does not invalidate the measured path.
+	if rev != g.revision {
+		g.mu.Unlock()
+		return errInspectInterrupted
+	}
+	gen, path := g.diagnostic.cleared[id][k+1], g.diagnostic.path
 	g.mu.Unlock()
-	return g.inspectItem(id, k, srcManual, gen)
+	return g.inspectItem(id, k, srcManual, gen, path)
 }
 
-func (g *gateway) inspectItem(id string, k int, sources uint8, gen uint64) error {
+func (g *gateway) inspectItem(id string, k int, sources uint8, gen, path uint64) error {
 	g.mu.Lock()
 	n, ok := g.cfg.nodes()[id]
-	ticket := inspectTicket{node: n, path: g.diagnostic.path, generation: gen}
+	ticket := inspectTicket{node: n, path: path, generation: gen}
 	g.mu.Unlock()
 	if !ok {
 		return errInspectStale
@@ -194,18 +207,17 @@ func (g *gateway) inspectOnce(id string, k int, ticket inspectTicket, sources ui
 		return stale
 	}
 	before := g.observed(id, k)
-	c := g.cfg.clone()
-	results := c.Results[id]
+	results := g.cfg.Results[id]
 	prior := results[k].Error
 	o := results[k].attempted(ip, err, now())
 	results[k] = o
-	c.Results[id] = results
-	if saveErr := g.save(c); saveErr != nil {
+	if saveErr := writeExit(g.db, id, results); saveErr != nil {
 		g.offline(saveErr)
 		return saveErr
 	}
+	g.cfg.Results[id] = results
 	if prior != o.Error && o.Error != "" {
-		g.event(c.label(id) + " · " + kinds[k] + " · " + o.Error)
+		g.event(g.cfg.label(id) + " · " + kinds[k] + " · " + o.Error)
 	}
 	g.noteRegionChange(id, k, before)
 	g.enforce()
@@ -224,31 +236,53 @@ func (g *gateway) inspectOnce(id string, k int, ticket inspectTicket, sources ui
 func (g *gateway) clearResults(ids, items []string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	c := g.cfg.clone()
+	tx, err := g.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	updates := make(map[string]Results)
+	clearDelay := slices.Contains(items, "delay")
 	for _, id := range ids {
-		if slices.Contains(items, "delay") {
-			if _, err := g.db.Exec("DELETE FROM timing WHERE id=?", id); err != nil {
+		if clearDelay {
+			if _, err = tx.Exec("DELETE FROM timing WHERE id=?", id); err != nil {
 				return err
 			}
+		}
+		r := g.cfg.Results[id]
+		for k, name := range kinds {
+			if slices.Contains(items, name) {
+				r[k] = Observation{}
+			}
+		}
+		if r != g.cfg.Results[id] {
+			if err = writeExit(tx, id, r); err != nil {
+				return err
+			}
+			updates[id] = r
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if clearDelay {
 			delete(g.health, id)
 			g.bumpGeneration(id, 0)
 		}
-		r := c.Results[id]
 		for k, name := range kinds {
 			if slices.Contains(items, name) {
 				g.bumpGeneration(id, k+1)
 				g.resetConfirm(id, k)
-				r[k] = Observation{}
 			}
 		}
-		if r == (Results{}) {
-			delete(c.Results, id)
-		} else {
-			c.Results[id] = r
+		if r, ok := updates[id]; ok {
+			if r == (Results{}) {
+				delete(g.cfg.Results, id)
+			} else {
+				g.cfg.Results[id] = r
+			}
 		}
-	}
-	if err := g.save(c); err != nil {
-		return err
 	}
 	g.enforce()
 	g.schedule()
@@ -279,7 +313,7 @@ func (g *gateway) diagnostics(ids, items []string) (string, []string, error) {
 			g.mu.Unlock()
 			return "", nil, errors.New("节点已变化，请刷新后重试")
 		}
-		jobs[id] = checkJob{flags, g.diagnostic.cleared[id]}
+		jobs[id] = checkJob{flags, g.diagnostic.cleared[id], g.diagnostic.path}
 	}
 	g.mu.Unlock()
 	var missed [3]int
@@ -289,6 +323,7 @@ func (g *gateway) diagnostics(ids, items []string) (string, []string, error) {
 type checkJob struct {
 	sources    [4]uint8
 	generation [4]uint64
+	path       uint64
 }
 
 // Each source is rechecked immediately before dispatch. Only an interrupted
@@ -305,7 +340,7 @@ func (g *gateway) runChecks(ids []string, jobs map[string]checkJob, missed *[3]i
 				continue
 			}
 			gen := job.generation[k+1]
-			err := g.inspectItem(id, k, src, gen)
+			err := g.inspectItem(id, k, src, gen, job.path)
 			switch err {
 			case nil, errNoRegion:
 				missed[k] = 0
@@ -324,7 +359,7 @@ func (g *gateway) runChecks(ids []string, jobs map[string]checkJob, missed *[3]i
 				}
 			case errInspectStale:
 				continue
-			case errInspectInterrupted:
+			case errInspectInterrupted, errInspectStopped:
 				if src == srcManual {
 					resultErr = err
 				} else {
@@ -339,36 +374,59 @@ func (g *gateway) runChecks(ids []string, jobs map[string]checkJob, missed *[3]i
 			}
 		}
 	}
-	// A latency request may have waited for a number of other checks.
-	// Do not retry a judged failure or a controller error indefinitely.
-	g.mu.Lock()
-	var delays []string
+	// A latency request may have waited for a number of other checks or a slot,
+	// so recheck its source at dispatch. Do not retry a judged failure or a
+	// controller error indefinitely.
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 8)
 	for _, id := range ids {
 		job := jobs[id]
-		if job.sources[0] != 0 && job.generation[0] == g.delayGeneration(id) && g.applicableLocked(id, 0, job.sources[0]) != 0 {
-			delays = append(delays, id)
+		if job.sources[0] == 0 {
+			continue
 		}
-	}
-	rev := g.revision
-	g.mu.Unlock()
-	if len(delays) > 0 {
-		if err := g.measure(delays, rev); err != nil {
-			resultErr = err
-			if errors.Is(err, errInspectInterrupted) {
-				g.mu.Lock()
-				for _, id := range delays {
-					if job := jobs[id]; job.sources[0] != srcManual && job.generation[0] == g.delayGeneration(id) {
-						g.enqueue(id, 0, job.sources[0])
-					}
-				}
-				g.mu.Unlock()
+		slots <- struct{}{}
+		g.mu.Lock()
+		wanted := job.generation[0] == g.delayGeneration(id) && g.applicableLocked(id, 0, job.sources[0]) != 0
+		rev := g.revision
+		g.mu.Unlock()
+		if !wanted {
+			<-slots
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			err := g.measureJobs([]string{id}, rev, jobs)
+			if err == nil {
+				return
 			}
-		}
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			interrupted := errors.Is(err, errInspectInterrupted)
+			if interrupted && job.sources[0] != srcManual && job.generation[0] == g.delayGeneration(id) {
+				g.enqueue(id, 0, job.sources[0])
+			}
+			if interrupted || resultErr == nil {
+				resultErr = err
+			}
+		}()
 	}
+	wg.Wait()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.running {
 		return "", failed, errInspectStopped
+	}
+	// A changed node can invalidate both its generation and its proxy path.
+	// A manual batch must not report those skipped items as completed.
+	for _, job := range jobs {
+		if job.path < g.diagnostic.restoredPath && !slices.Contains(job.sources[:], srcManual) {
+			// Old automatic work cannot resolve the restored subscriptions.
+			return "", failed, nil
+		}
+		if job.path != g.diagnostic.path && slices.Contains(job.sources[:], srcManual) {
+			return "", failed, errInspectInterrupted
+		}
 	}
 	if err := g.resolvePending(); err != nil {
 		return "", failed, err
@@ -435,7 +493,7 @@ func (g *gateway) background() {
 				for _, n := range f.Nodes {
 					if src, ok := g.queue[n.ID]; ok {
 						ids = append(ids, n.ID)
-						jobs[n.ID] = checkJob{src, g.diagnostic.cleared[n.ID]}
+						jobs[n.ID] = checkJob{src, g.diagnostic.cleared[n.ID], g.diagnostic.path}
 					}
 				}
 			}

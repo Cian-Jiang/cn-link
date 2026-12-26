@@ -258,6 +258,7 @@ func (g *gateway) geoAction(update bool) (string, error) {
 		return "可更新至 " + version, nil
 	}
 	before := g.regionSnapshot()
+	g.geoReaders.Wait()
 	g.geo.close()
 	g.geo = next
 	g.geo.checked = now()

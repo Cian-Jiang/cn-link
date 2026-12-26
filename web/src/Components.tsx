@@ -31,25 +31,31 @@ export function Components() {
   const [choice, choose] = useState("");
   const u = data?.Update;
   useEffect(() => {
+    if (pending) return;
     let live = true;
+    let timer: number;
     async function load() {
+      let delay = 8000;
       try {
         const result = await request("components", {});
         if (live) {
           setData(result);
+          if (result.Update.Busy) delay = 2000;
           if (!result.Update.Busy) sessionStorage.removeItem("appUpgrade");
         }
       } catch {
         if (live) setData(undefined);
+      } finally {
+        if (live) timer = window.setTimeout(load, delay);
       }
     }
     void load();
-    const timer = setInterval(load, u?.Busy ? 2000 : 8000);
+
     return () => {
       live = false;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
-  }, [u?.Busy, pending]);
+  }, [pending]);
 
   async function submit(ID: string, Name = "") {
     setPending(true);
@@ -58,7 +64,6 @@ export function Components() {
     try {
       await request("maintenance", { ID, Name });
       if (ID === "cn-link") sessionStorage.setItem("appUpgrade", Name);
-      setData(await request("components", {}));
     } catch (e) {
       setError(e instanceof Error ? e.message : "请核对任务状态");
     } finally {
@@ -99,7 +104,7 @@ export function Components() {
     !!data?.Mihomo &&
     u.Latest.localeCompare(data.Mihomo, "en", { numeric: true }) > 0;
   return (
-    <section>
+    <section id="updates">
       <header>
         <h2>组件更新</h2>
         <ArrowUpCircle />

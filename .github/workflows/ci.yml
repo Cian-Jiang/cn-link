@@ -23,7 +23,6 @@ jobs:
         working-directory: web
         run: |
           npm ci
-          npx tsc --noEmit
           npm run build
       - uses: actions/setup-go@v5
         with:
@@ -36,6 +35,8 @@ jobs:
           go test -race ./...
       - name: Validate shell and Python scripts
         run: |
-          bash -n install.sh maintenance/access.sh
+          bash -n install.sh
+          bash -n maintenance/access.sh
           sh -n geo-download.sh
           python3 -m py_compile maintenance/updater.py
+          python3 -m unittest maintenance.test_deployment

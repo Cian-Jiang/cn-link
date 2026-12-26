@@ -56,8 +56,10 @@ type Peer struct {
 }
 
 type Node struct {
-	ID, Name, Alias, Provider string
-	Proxy                     map[string]any
+	OriginalName                    string `json:",omitempty"`
+	ID, Name, Alias, Provider, Note string
+	Favorite                        bool
+	Proxy                           map[string]any
 }
 
 func (n Node) display() string {
@@ -67,7 +69,13 @@ func (n Node) display() string {
 	return n.Name
 }
 
+type candidateUndo struct{ Order, Added []string }
+type FeedChanges struct {
+	Added, Removed, Changed, Joined, Lost []string
+	ActiveImpact                          string
+}
 type Feed struct {
+	Changes                              *FeedChanges
 	ID, Name, URL, Error                 string
 	Hours                                int
 	EditSchedule                         bool `json:"-"`
@@ -78,7 +86,7 @@ type Feed struct {
 
 type Config struct {
 	Settings          Settings
-	Results           map[string]Results
+	Results           map[string]Results `json:"-"`
 	Last              string
 	ServerKey, Secret string
 	Password          []byte
@@ -94,6 +102,11 @@ type Event struct {
 
 type gateway struct {
 	mu                     sync.Mutex
+	geoReaders             sync.WaitGroup
+	undo                   *candidateUndo
+	activeSince, lastPrune int64
+	lastSwitch             Event
+	outages                map[string]bool
 	db                     *sql.DB
 	cfg                    Config
 	events                 []Event
@@ -158,12 +171,21 @@ func openGateway(path string) (*gateway, error) {
 	if err != nil {
 		return nil, err
 	}
+	opened := false
+	defer func() {
+		if !opened {
+			db.Close()
+		}
+	}()
 	db.SetMaxOpenConns(1)
 	g := &gateway{lastBulk: time.Now(), db: db, health: map[string]Health{}, fetching: map[string]bool{}, trigger: make(chan struct{}, 1)}
 	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS timing(id TEXT PRIMARY KEY, checked INTEGER, delay INTEGER); CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS events (at INTEGER, message TEXT)"); err != nil {
 		return nil, err
 	}
 	if err = ensureTiming(db); err != nil {
+		return nil, err
+	}
+	if _, err = db.Exec(historySchema); err != nil {
 		return nil, err
 	}
 	g.cfg.Settings = defaults()
@@ -202,11 +224,14 @@ func openGateway(path string) (*gateway, error) {
 		}
 	} else if err != nil {
 		return nil, err
-	} else if err = json.Unmarshal(b, &g.cfg); err != nil {
+	} else if err = g.loadConfig(b); err != nil {
 		return nil, err
 	}
-	if g.cfg.Results == nil {
-		g.cfg.Results = map[string]Results{}
+	if err = g.loadExits(); err != nil {
+		return nil, err
+	}
+	if err = db.QueryRow("SELECT at,message FROM last_switch WHERE id=1").Scan(&g.lastSwitch.At, &g.lastSwitch.Message); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
 	}
 	if err = g.loadTiming(); err != nil {
 		return nil, err
@@ -224,18 +249,57 @@ func openGateway(path string) (*gateway, error) {
 		}
 		g.events = append(g.events, e)
 	}
-	return g, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	opened = true
+	return g, nil
 }
-func (g *gateway) save(c Config) error {
+func (g *gateway) save(c Config) error { return g.saveInstalled(c, nil) }
+func (g *gateway) saveInstalled(c Config, invalid []string) error {
+	tx, err := g.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = writeConfig(tx, c); err != nil {
+		return err
+	}
+	for id := range g.cfg.Results {
+		if _, ok := c.Results[id]; !ok {
+			if err = writeExit(tx, id, Results{}); err != nil {
+				return err
+			}
+		}
+	}
+	for id, r := range c.Results {
+		if r != g.cfg.Results[id] {
+			if err = writeExit(tx, id, r); err != nil {
+				return err
+			}
+		}
+	}
+	for _, id := range invalid {
+		if _, err = tx.Exec("DELETE FROM timing WHERE id=?", id); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	for _, id := range invalid {
+		delete(g.outages, id)
+	}
+	g.cfg = c
+	return nil
+}
+func writeConfig(tx *sql.Tx, c Config) error {
 	b, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	if _, err = g.db.Exec("INSERT OR REPLACE INTO config(id,data) VALUES (1,?)", b); err != nil {
-		return err
-	}
-	g.cfg = c
-	return nil
+	_, err = tx.Exec("INSERT OR REPLACE INTO config(id,data) VALUES (1,?)", b)
+	return err
 }
 func (g *gateway) event(msg string) {
 	e := Event{now(), msg}

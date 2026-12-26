@@ -10,6 +10,8 @@ import (
 type Action struct {
 	ID, Name, URL, Password, Old string
 	Hours                        int
+	Note                         string
+	Favorite                     bool
 	Settings                     Settings
 	Order                        []string
 	Filter                       NodeFilter
@@ -17,10 +19,13 @@ type Action struct {
 	EditSchedule                 bool
 }
 
+var installCore = loadCore
+
 func (g *gateway) install(c Config) error {
 	if !g.wgOK {
 		return errors.New("WireGuard 尚未就绪")
 	}
+	g.pauseExit()
 	before, after := g.cfg.nodes(), c.nodes()
 	var invalid []string
 	for id, old := range before {
@@ -34,13 +39,13 @@ func (g *gateway) install(c Config) error {
 		c.Last = ""
 	}
 	g.beginCheckReload()
-	if err := loadCore(c); err != nil {
-		if oldErr := loadCore(g.cfg); oldErr != nil {
+	if err := installCore(c); err != nil {
+		if oldErr := installCore(g.cfg); oldErr != nil {
 			g.endCheckReload()
 			g.offline(oldErr)
 		} else {
 			g.endCheckReload()
-			g.active = reject
+			g.setActive(reject)
 			g.revision++
 			g.resetStreaks()
 			g.retained = nil
@@ -49,17 +54,21 @@ func (g *gateway) install(c Config) error {
 		return errors.New("代理内核未能应用配置，请检查网关状态")
 	}
 	g.endCheckReload()
-	if err := g.save(c); err != nil {
+	if err := g.saveInstalled(c, invalid); err != nil {
 		g.offline(err)
 		return err
 	}
 	g.revision++
-	g.active = reject
+	g.setActive(reject)
+	if g.undo != nil {
+		missing := func(id string) bool { _, ok := after[id]; return !ok }
+		g.undo.Order = slices.DeleteFunc(g.undo.Order, missing)
+		g.undo.Added = slices.DeleteFunc(g.undo.Added, missing)
+	}
 	for _, id := range invalid {
 		g.bumpNodeCheck(id)
 		delete(g.health, id)
 		delete(g.queue, id)
-		g.db.Exec("DELETE FROM timing WHERE id=?", id)
 	}
 	g.resetStreaks()
 	g.retained = nil
@@ -111,12 +120,32 @@ func candidateOrderWith(c Config, op string, ids []string, insert func(order, ad
 	}
 }
 
+// A reload closes the exit without judging it, so the line in use may resume
+// afterwards. Two failures with failover on mean a round is about to drop it.
+func (g *gateway) pauseExit() {
+	if g.active == "" || g.active == reject {
+		return
+	}
+	g.diagnostic.paused = g.active
+	h, ok := g.health[g.active]
+	if !ok || g.cfg.Settings.Failover && h.Fail >= 2 {
+		return
+	}
+	h.State, h.Success, h.Fail = "up", 0, 0
+	g.health[g.active] = h
+}
+
 func (g *gateway) resetStreaks() {
 	g.recovered = nil
 	for id, h := range g.health {
 		h.Success, h.Fail = 0, 0
-		if h.Checked != 0 && !h.Known {
-			h.State = "unknown"
+		if (g.cfg.Settings.Monitor || g.cfg.Settings.Bulk) && (h.State == "down" || h.State == "recovering") {
+			h.State = "down"
+		} else if h.Checked != 0 && !h.Known {
+			// "up" survives an inconclusive result here, also across a second reload.
+			if h.State != "up" {
+				h.State = "unknown"
+			}
 		} else {
 			h.State = ""
 		}
@@ -188,50 +217,76 @@ func (g *gateway) change(op string, a Action) error {
 	defer g.mu.Unlock()
 	c := g.cfg.clone()
 	switch op {
-	case "alias":
+	case "alias", "node-meta":
 		for i, f := range c.Feeds {
 			for j, n := range f.Nodes {
 				if n.ID != a.ID {
 					continue
 				}
 				c.Feeds[i].Nodes = slices.Clone(f.Nodes)
-				c.Feeds[i].Nodes[j].Alias = strings.TrimSpace(a.Name)
+				node := &c.Feeds[i].Nodes[j]
+				if op == "alias" {
+					node.Alias = strings.TrimSpace(a.Name)
+				} else {
+					node.Note = strings.TrimSpace(a.Note)
+					node.Favorite = a.Favorite
+				}
 				return g.save(c)
 			}
 		}
 		return errors.New("节点已移除")
 	case "save-filter", "reorder-filters", "pause-filter", "resume-filter", "delete-filter":
 		return g.editFilter(c, op, a)
-	case "order", "add-candidates", "remove-candidates":
-		next, err := candidateOrderWith(c, op, a.Order, func(order, added []string) []string {
-			return g.insertCandidates(c, order, added)
-		})
-		if err != nil {
-			return err
+	case "order", "add-candidates", "remove-candidates", "undo-candidates":
+		var next []string
+		var undo *candidateUndo
+		if op == "undo-candidates" {
+			if g.undo == nil {
+				return errors.New("没有可撤销的候选调整")
+			}
+			next = g.undoOrder(c)
+		} else {
+			undo = &candidateUndo{Order: c.Order}
+			var err error
+			next, err = candidateOrderWith(c, op, a.Order, func(order, added []string) []string {
+				undo.Added = added
+				return g.insertCandidates(c, order, added)
+			})
+			if err != nil {
+				return err
+			}
 		}
 		if slices.Equal(c.Order, next) {
+			if op == "undo-candidates" {
+				g.undo = nil
+			}
 			return nil
 		}
 		c.Order = next
 		if op == "add-candidates" {
-			// If the user takes ownership of a pending node, a later manual removal wins.
+			// A later manual removal must win over an outstanding filter check.
 			for i, f := range c.Feeds {
 				if len(f.Pending) > 0 {
 					c.Feeds[i].Pending = slices.DeleteFunc(slices.Clone(f.Pending), func(p pendingNode) bool { return slices.Contains(next, p.ID) })
 				}
 			}
 		}
-		if op == "order" {
+		if sameMembers(g.cfg.Order, next) {
 			if err := g.save(c); err != nil {
 				return err
 			}
 			g.revision++
 			g.recovered = nil
-			g.lastRestore = time.Now()
+			g.lastRestore = clock()
 		} else if err := g.install(c); err != nil {
 			return err
 		}
-		g.event("已更新候选顺序")
+		g.undo = undo
+		if op == "undo-candidates" {
+			g.event("已撤销上次候选调整")
+		} else {
+			g.event("已更新候选顺序")
+		}
 		return nil
 	case "remove-feed":
 		i := slices.IndexFunc(c.Feeds, func(f Feed) bool { return f.ID == a.ID })
@@ -297,7 +352,8 @@ func (g *gateway) change(op string, a Action) error {
 				return err
 			}
 			g.running = false
-			g.active = reject
+			g.pauseExit()
+			g.setActive(reject)
 			g.revision++
 			g.schedule()
 		}

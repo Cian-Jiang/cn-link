@@ -113,7 +113,7 @@ func TestAdminAndPersistence(t *testing.T) {
 		h.ServeHTTP(w, req)
 		return w
 	}
-	if call("GET", "/api/state", "", nil).Code != 401 {
+	if call("GET", "/api/state?page=nodes", "", nil).Code != 401 {
 		t.Fatal("missing auth")
 	}
 	w := call("POST", "/api/login", `{"Password":"test-secret-123"}`, nil)
@@ -121,7 +121,7 @@ func TestAdminAndPersistence(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	cookie := w.Result().Cookies()[0]
-	res := call("GET", "/api/state", "", cookie).Result()
+	res := call("GET", "/api/state?page=nodes", "", cookie).Result()
 	data, _ := io.ReadAll(res.Body)
 	res.Body.Close()
 	if res.StatusCode != 200 {
@@ -133,7 +133,7 @@ func TestAdminAndPersistence(t *testing.T) {
 		}
 	}
 	call("POST", "/api/logout", "{}", cookie)
-	if call("GET", "/api/state", "", cookie).Code != 401 {
+	if call("GET", "/api/state?page=nodes", "", cookie).Code != 401 {
 		t.Fatal("logout failed")
 	}
 }

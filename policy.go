@@ -24,6 +24,11 @@ const unknownHealth = "代理内核无法确认连通性"
 func (h Health) judged() bool { return h.Known && h.Checked != 0 }
 func (h Health) ok() bool     { return h.judged() && h.Delay > 0 }
 
+func (h Health) ready() bool { return h.ok() && h.State == "up" }
+func (h Health) blocked() bool {
+	return h.Fail > 0 || h.State == "down" || h.State == "recovering" || h.State == "unknown"
+}
+
 func (h Health) attempt(delay int, known bool) Health {
 	h.Checked = now()
 	h.Known = known

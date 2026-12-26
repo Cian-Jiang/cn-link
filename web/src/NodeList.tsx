@@ -1,4 +1,4 @@
-import { Details, attribution, checks, items } from "./Policy";
+import { Details, checks, items } from "./Policy";
 import { useRef, useState } from "react";
 import { arrayMove } from "@dnd-kit/sortable";
 import {
@@ -16,7 +16,8 @@ import {
   Plus,
   Search,
   CircleMinus,
-  Square,
+  Star,
+  NotebookPen,
   X,
 } from "lucide-react";
 import {
@@ -27,6 +28,7 @@ import {
   type NodeInfo,
   type NodeFilter,
   type State,
+  type Period,
 } from "./api";
 
 export type ListedNode = NodeInfo & { source: string; feed: string };
@@ -140,7 +142,6 @@ export type FilterGroup = {
   id: string;
   rank: number;
   label: string;
-  rule: NodeFilter;
 };
 
 export function activeFilterGroups(s: State): FilterGroup[] {
@@ -149,90 +150,31 @@ export function activeFilterGroups(s: State): FilterGroup[] {
     (rule) => {
       const raw = rule.Name || describeRule(rule, s) || "全部节点";
       const label = raw.length > 20 ? raw.slice(0, 20) + "…" : raw;
-      return { id: rule.ID, rank: ++rank, label, rule };
+      return { id: rule.ID, rank: ++rank, label };
     },
   );
 }
 
-function ruleMatchesSource(r: NodeFilter, n: ListedNode): boolean {
-  if (r.Paused || r.Membership === "in") return false;
-  if (r.Feed && r.Feed !== n.feed) return false;
-  if (r.Protocol && r.Protocol !== n.Type) return false;
-  if (r.Provider && r.Provider !== n.Provider) return false;
-  const text = [n.Name, n.Original].join(" ").toLowerCase();
-  const exclude = keywordGroups(r.Exclude).flat();
-  if (exclude.some((term) => text.includes(term))) return false;
-  const include = keywordGroups(r.Query);
+export function Statistics({
+  node,
+  period,
+}: {
+  node: NodeInfo;
+  period: Period;
+}) {
+  const stat = node.Stats[period];
+  const mins = Math.floor(stat.Seconds / 60);
   return (
-    !include.length ||
-    include.some((group) => group.every((term) => text.includes(term)))
+    <span className="node-meta">
+      {stat.Samples} 次有效检测 · 成功率{" "}
+      {stat.Samples
+        ? ((100 * stat.Successes) / stat.Samples).toFixed(1) + "%"
+        : "—"}{" "}
+      · 失效 {stat.Failures} 次 · 使用{" "}
+      {mins >= 60 ? Math.floor(mins / 60) + " 小时 " : ""}
+      {mins % 60} 分 {stat.Seconds % 60} 秒
+    </span>
   );
-}
-
-function evaluateRule(
-  r: NodeFilter,
-  n: ListedNode,
-): { match: boolean; wait: boolean } {
-  let wait = false;
-  const h = n.Health;
-  const needsDelay = r.Max > 0 || r.Result === "ok" || r.Result === "failed";
-  if (r.Result === "untested" && h.Checked !== 0)
-    return { match: false, wait: false };
-  if (needsDelay) {
-    if (h.Checked === 0 || !h.Known) {
-      wait = true;
-    } else if (
-      r.Result === "failed"
-        ? h.Delay !== 0
-        : !(h.Delay > 0 && (r.Max === 0 || h.Delay <= r.Max))
-    ) {
-      return { match: false, wait: false };
-    }
-  }
-  const tcp = n.Checks[0],
-    udp = n.Checks[1];
-  if (r.Status && r.Status !== tcp.Status) {
-    if (tcp.Attempt === 0 || (!tcp.IP && r.Status === "valid")) {
-      wait = true;
-    } else {
-      return { match: false, wait: false };
-    }
-  }
-  if (r.Region) {
-    if (!tcp.Valid || !tcp.Code) {
-      wait = true;
-    } else if (
-      !(tcp.Code + " " + tcp.Region)
-        .toLowerCase()
-        .includes(r.Region.trim().toLowerCase())
-    ) {
-      return { match: false, wait: false };
-    }
-  }
-  const udpStat =
-    n.Type === "http" || n.UDP === false ? "no" : udp.Valid ? "yes" : "unknown";
-  if (r.UDP && r.UDP !== udpStat) {
-    if (r.UDP === "yes" && udpStat === "unknown") {
-      wait = true;
-    } else {
-      return { match: false, wait: false };
-    }
-  }
-  return { match: !wait, wait };
-}
-
-export function nodeFilterGroup(
-  n: ListedNode,
-  groups: FilterGroup[],
-): FilterGroup | null {
-  let waiting: FilterGroup | null = null;
-  for (const g of groups) {
-    if (!ruleMatchesSource(g.rule, n)) continue;
-    const { match, wait } = evaluateRule(g.rule, n);
-    if (match) return g;
-    if (wait && !waiting) waiting = g;
-  }
-  return waiting;
 }
 
 type Props = {
@@ -240,16 +182,13 @@ type Props = {
   nodes: ListedNode[];
   run: Run;
   chosen: string[];
-  setChosen: (next: string[]) => void;
+  visible: boolean;
+  jobs: Map<string, string[]>;
+  period: Period;
   progress: { total: number; done: number } | null;
-  stopping: boolean;
-  stopMeasure: () => void;
-  message: string;
+
   setMessage: (msg: string) => void;
-  measure: (
-    ids: string[],
-    plannedFor?: (id: string) => string[],
-  ) => Promise<void>;
+  measure: (ids: string[]) => Promise<void>;
 };
 
 export function NodeList({
@@ -257,15 +196,16 @@ export function NodeList({
   nodes,
   run,
   chosen,
-  setChosen,
+  visible,
+  jobs,
+  period,
   progress,
-  stopping,
-  stopMeasure,
-  message,
+
   setMessage,
   measure,
 }: Props) {
-  const [scope, setScope] = useState("all");
+  const [noting, setNoting] = useState("");
+  const [favorites, setFavorites] = useState(false);
   const [renaming, setRenaming] = useState("");
   const [filters, setFilters] = useState(defaults);
   const [name, setName] = useState("");
@@ -277,11 +217,13 @@ export function NodeList({
   const nameInput = useRef<HTMLInputElement>(null);
   const [sort, setSort] = useState("");
   const [selected, setSelected] = useState(new Set<string>());
+  if (!visible) return null;
   const candidates = new Map(s.Order.map((id, i) => [id, i + 1]));
   const include = keywordGroups(filters.query);
   const exclude = keywordGroups(filters.exclude).flat();
   const region = filters.region.trim().toLowerCase();
   const list = nodes.filter((n) => {
+    if (favorites && !n.Favorite) return false;
     if (filters.feed && filters.feed !== n.feed) return false;
     if (filters.provider && filters.provider !== n.Provider) return false;
     if (
@@ -348,22 +290,12 @@ export function NodeList({
       bulk ? clear : undefined,
     );
   }
-  function scopedItems(n: NodeInfo) {
-    return chosen.filter((item) => {
-      if (scope === "all") return true;
-      if (item === "delay") return scope === "untested" && !n.Health.Checked;
-      const d = n.Checks[items.indexOf(item) - 1];
-      return scope === "untested" ? !d.Attempt : !!d.Success && !d.Valid;
-    });
-  }
-  const jobs = new Map(nodes.map((n) => [n.ID, scopedItems(n)]));
   const eligible = (id: string) => !!jobs.get(id)?.length;
   const targets = (selected.size ? picked : list)
     .map((n) => n.ID)
     .filter(eligible);
-  const candidateTargets = s.Order.filter(eligible);
-  const runScopedMeasure = (ids: string[]) =>
-    void measure(ids, (id) => jobs.get(id) ?? []);
+
+  const runScopedMeasure = (ids: string[]) => void measure(ids);
   const filtered = Boolean(
     include.length ||
     exclude.length ||
@@ -449,76 +381,28 @@ export function NodeList({
             {list.length} / {nodes.length}
           </small>
         </h2>
-        {progress ? (
-          <button
-            type="button"
-            onClick={stopMeasure}
-            disabled={stopping}
-            title="当前一批完成后停止"
-          >
-            <Square />
-            {stopping ? "当前批次结束后停止" : "停止检测"} {progress.done}/
-            {progress.total} 项
-          </button>
-        ) : (
-          <button
-            disabled={!targets.length || !chosen.length}
-            onClick={() => runScopedMeasure(targets)}
-          >
-            <Activity />
-            {selected.size ? "检测已选" : "检测当前列表"} ({targets.length})
-          </button>
-        )}
+        <button
+          disabled={!!progress || !targets.length}
+          onClick={() => runScopedMeasure(targets)}
+        >
+          <Activity />
+          {selected.size ? "检测已选" : "检测当前列表"} ({targets.length} 个节点
+          · {targets.reduce((sum, id) => sum + jobs.get(id)!.length, 0)} 项)
+        </button>
       </header>
-      {progress && (
-        <progress
-          aria-label="检测进度"
-          max={progress.total}
-          value={progress.done}
-        />
-      )}
-      {message && (
-        <p role="status" className="measure-message">
-          {message}
-        </p>
-      )}
       <div className="check-options">
         <div className="setting-line">
-          {checks.map((title, i) => (
-            <label key={title} className="opt">
-              <input
-                type="checkbox"
-                disabled={!!progress}
-                checked={chosen.includes(items[i])}
-                onChange={(e) =>
-                  setChosen(
-                    e.target.checked
-                      ? [...chosen, items[i]]
-                      : chosen.filter((x) => x !== items[i]),
-                  )
-                }
-              />
-              {title}
-            </label>
-          ))}
-        </div>
-        <div className="setting-line">
-          <select
-            aria-label="检测范围"
-            value={scope}
-            disabled={!!progress}
-            onChange={(e) => setScope(e.target.value)}
-          >
-            <option value="all">全部所选项目</option>
-            <option value="untested">仅未检测</option>
-            <option value="expired">仅已过期</option>
-          </select>
-          <button
-            disabled={!!progress || !candidateTargets.length}
-            onClick={() => runScopedMeasure(candidateTargets)}
-          >
-            检测全部候选 ({candidateTargets.length})
-          </button>
+          <label className="opt">
+            <input
+              type="checkbox"
+              checked={favorites}
+              onChange={(e) => {
+                setFavorites(e.target.checked);
+                clear();
+              }}
+            />
+            只看收藏（仅当前列表）
+          </label>
           <button
             disabled={!!progress || !picked.length || !chosen.length}
             onClick={() =>
@@ -533,11 +417,6 @@ export function NodeList({
             清除已选结果
           </button>
         </div>
-        <p>
-          检测范围按每个节点的各项结果分别判断。出口查询会访问外部服务。
-          {scope === "expired" && "连通性和延迟没有有效期。"}
-          {attribution}
-        </p>
         {picked.length > 0 && chosen.length > 0 && (
           <p>
             清除操作不受检测范围限制，将清除勾选的 {picked.length} 个节点的
@@ -713,9 +592,12 @@ export function NodeList({
         <button
           type="button"
           className="plain reset-node-filter"
-          disabled={!Object.values(filters).some(Boolean) && !sort}
+          disabled={
+            !Object.values(filters).some(Boolean) && !sort && !favorites
+          }
           onClick={() => {
             setFilters(defaults);
+            setFavorites(false);
             setSort("");
             clear();
           }}
@@ -734,7 +616,7 @@ export function NodeList({
             : editedRule?.Paused
               ? "保存后仍为暂停状态，启用后才会自动加入新节点。"
               : filtered
-                ? "更新时只将匹配的新节点追加到队尾，现有优先级不变。"
+                ? "匹配的新节点加入对应组末尾，现有候选顺序不变。"
                 : "当前没有筛选限制，保存后将自动追加所有订阅的新增节点。"}
         </p>
       </div>
@@ -744,7 +626,7 @@ export function NodeList({
             已保存的筛选 <small>{s.Filters.length}</small>
           </h3>
           <p>
-            启用的筛选按从上到下的顺序作为“出口优先级”的分组梯队；新增与手动加入的候选都会插入对应分组末尾，未命中任何分组的放在最后。
+            启用的筛选从上到下决定分组顺序。新候选加入对应组末尾，未分组的放在最后。
           </p>
           {(() => {
             const rankById = new Map(
@@ -753,7 +635,13 @@ export function NodeList({
             const moveFilter = (from: number, to: number) =>
               run(
                 "reorder-filters",
-                { Order: arrayMove(s.Filters.map((x) => x.ID), from, to) },
+                {
+                  Order: arrayMove(
+                    s.Filters.map((x) => x.ID),
+                    from,
+                    to,
+                  ),
+                },
                 "筛选分组顺序已更新",
               );
             return s.Filters.map((r, idx) => {
@@ -917,6 +805,15 @@ export function NodeList({
               />
               <span className="grow">
                 <b>{n.Name}</b>
+                {n.Note && <span className="node-meta">备注 · {n.Note}</span>}
+                <Statistics node={n} period={period} />
+                {n.Group < s.Filters.length && (
+                  <span className="badge">
+                    {s.Filters[n.Group].Name ||
+                      describeRule(s.Filters[n.Group], s) ||
+                      "全部节点"}
+                  </span>
+                )}
                 {n.Name !== n.Original && (
                   <span className="node-meta">原名 {n.Original}</span>
                 )}
@@ -942,6 +839,27 @@ export function NodeList({
             </label>
             <Delay node={n} />
             <div className="tools">
+              <button
+                type="button"
+                title={n.Favorite ? "取消收藏" : "收藏节点"}
+                aria-pressed={n.Favorite}
+                onClick={() =>
+                  run("node-meta", {
+                    ID: n.ID,
+                    Note: n.Note,
+                    Favorite: !n.Favorite,
+                  })
+                }
+              >
+                <Star fill={n.Favorite ? "currentColor" : "none"} />
+              </button>
+              <button
+                type="button"
+                title="编辑备注"
+                onClick={() => setNoting(n.ID)}
+              >
+                <NotebookPen />
+              </button>
               <button title="修改节点名称" onClick={() => setRenaming(n.ID)}>
                 <PenLine />
               </button>
@@ -986,6 +904,36 @@ export function NodeList({
               </summary>
               <Details n={n} s={s} />
             </details>
+            {noting === n.ID && (
+              <form
+                className="tools alias-edit"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void run(
+                    "node-meta",
+                    {
+                      ID: n.ID,
+                      Note: new FormData(e.currentTarget).get("Note"),
+                      Favorite: n.Favorite,
+                    },
+                    "备注已保存",
+                    () => setNoting(""),
+                  );
+                }}
+              >
+                <input
+                  autoFocus
+                  name="Note"
+                  aria-label="本地备注"
+                  defaultValue={n.Note}
+                  placeholder="本地备注，留空可清除"
+                />
+                <button className="primary">保存备注</button>
+                <button type="button" onClick={() => setNoting("")}>
+                  取消
+                </button>
+              </form>
+            )}
             {renaming === n.ID && (
               <form
                 className="tools alias-edit"

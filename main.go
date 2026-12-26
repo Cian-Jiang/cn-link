@@ -32,6 +32,9 @@ type attemptBucket struct {
 }
 
 type server struct {
+	requests sync.RWMutex
+	backupMu sync.Mutex
+	preview  *restorePreview
 	g        *gateway
 	auth     sync.Mutex
 	sessions map[string]time.Time
@@ -140,43 +143,12 @@ func (s *server) account(w http.ResponseWriter, r *http.Request, op string, a Ac
 	return nil
 }
 
-func (g *gateway) status() object {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	c := g.cfg
-	ps, ok := peers(c)
-	feeds := []object{}
-	for _, f := range c.Feeds {
-		nodes := []object{}
-		for _, n := range f.Nodes {
-			nodes = append(nodes, object{
-				"ID": n.ID, "Name": n.display(), "Original": n.Name, "Provider": n.Provider,
-				"Type": n.Proxy["type"], "UDP": n.Proxy["udp"],
-				"Health": g.health[n.ID], "Checks": g.details(n.ID),
-			})
-		}
-		feeds = append(feeds, object{
-			"ID": f.ID, "Name": f.Name, "Local": f.local(), "Nodes": nodes,
-			"Updated": f.Updated, "Next": f.nextUpdate(), "Hours": f.Hours,
-			"Remaining": f.Remaining, "Expires": f.Expires, "Pending": len(f.Pending),
-			"Error": f.Error, "Fetching": g.fetching[f.ID],
-		})
-	}
-	return object{
-		"Geo": g.geo.info(), "UDPBlocked": g.udpBlocked,
-		"DefaultDNS": defaultDNS(), "DefaultProbes": defaultProbes(), "WebAccess": webAccess(),
-		"Settings": c.Settings, "Peers": ps, "Feeds": feeds,
-		"Filters":   append([]NodeFilter{}, c.Filters...),
-		"Order":     append([]string{}, c.Order...),
-		"Events":    append([]Event{}, g.events...),
-		"WireGuard": ok && g.wgOK, "Running": g.running, "Active": g.active, "Fault": g.fault,
-		"Probing": g.probing || g.bulkRunning || g.restoring,
-	}
-}
-
 func (g *gateway) measure(ids []string, rev uint64) error {
+	return g.measureJobs(ids, rev, nil)
+}
+func (g *gateway) measureJobs(ids []string, rev uint64, jobs map[string]checkJob) error {
 	g.mu.Lock()
-	if !g.running || g.revision != rev {
+	if !g.running || g.revision != rev || (jobs != nil && len(ids) > 0 && jobs[ids[0]].path != g.diagnostic.path) {
 		g.mu.Unlock()
 		return errInspectInterrupted
 	}
@@ -186,7 +158,7 @@ func (g *gateway) measure(ids []string, rev uint64) error {
 		generations[id] = g.delayGeneration(id)
 	}
 	g.mu.Unlock()
-	results := g.testNodes(ids, targets, rev)
+	results := g.testNodes(ids, targets, rev, path)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.running || path != g.diagnostic.path || !slices.Equal(targets, g.cfg.Settings.Probes) {
@@ -218,7 +190,7 @@ func (g *gateway) testTarget(id, raw string) (string, error) {
 	}
 	g.mu.Lock()
 	_, exists := g.cfg.nodes()[id]
-	ready, rev := g.running, g.revision
+	ready, rev, path := g.running, g.revision, g.diagnostic.path
 	g.mu.Unlock()
 	if !exists {
 		return "", errors.New("请选择已导入的节点")
@@ -229,7 +201,7 @@ func (g *gateway) testTarget(id, raw string) (string, error) {
 	delay, known := probe(id, target)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if rev != g.revision {
+	if !g.running || rev != g.revision || path != g.diagnostic.path {
 		return "", errors.New("节点配置已变化，请重试")
 	}
 	if !known {
@@ -330,15 +302,41 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	op := strings.TrimPrefix(r.URL.Path, "/api/")
+	// Drain older requests before replacing credentials and configuration.
+	// Queued requests validate their session only after the restore completes.
+	if op == "restore" {
+		// A waiting writer blocks every other request, so reject strangers first.
+		if !s.valid(r) {
+			w.WriteHeader(401)
+			return
+		}
+		s.requests.Lock()
+		defer s.requests.Unlock()
+	} else {
+		s.requests.RLock()
+		defer s.requests.RUnlock()
+	}
 	if op != "login" && !s.valid(r) {
 		w.WriteHeader(401)
 		return
 	}
 	if r.Method == "GET" && op == "state" {
-		json.NewEncoder(w).Encode(s.g.status())
+		page := r.URL.Query().Get("page")
+		if !slices.Contains([]string{"overview", "vpn", "nodes", "settings"}, page) {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(object{"Error": "请选择有效页面"})
+			return
+		}
+		state, err := s.g.status(page)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(object{"Error": "无法读取网关状态"})
+			return
+		}
+		json.NewEncoder(w).Encode(state)
 		return
 	}
-	if r.Method != "POST" || r.Header.Get("X-CN-Link") != "1" || (op != "upload" && r.Header.Get("Content-Type") != "application/json") {
+	if r.Method != "POST" || r.Header.Get("X-CN-Link") != "1" || (op != "upload" && op != "restore-preview" && r.Header.Get("Content-Type") != "application/json") {
 		w.WriteHeader(http.StatusForbidden)
 		json.NewEncoder(w).Encode(object{"Error": "请求被拒绝"})
 		return
@@ -351,7 +349,7 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var a Action
-	if op != "upload" {
+	if op != "upload" && op != "restore-preview" {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&a); err != nil {
 			w.WriteHeader(400)
 			json.NewEncoder(w).Encode(object{"Error": "请求格式无效，请检查填写内容"})
@@ -361,6 +359,10 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	var err error
 	var value string
 	switch op {
+	case "backup", "restore-preview", "restore", "rollback":
+		if err = s.backupAPI(w, r, op, a); err == nil {
+			return
+		}
 	case "login", "logout", "password":
 		err = s.account(w, r, op, a)
 		if err == nil && op == "login" && r.TLS != nil {
@@ -395,6 +397,9 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 		err = core("POST", "/cache/dns/flush", nil, nil)
 	case "exit":
 		value, err = s.g.exitIP()
+	case "diagnose":
+		json.NewEncoder(w).Encode(s.g.diagnose())
+		return
 	case "components":
 		json.NewEncoder(w).Encode(components())
 		return
@@ -418,18 +423,9 @@ func handler(g *gateway) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", s.api)
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("gateway") == "1" {
-			g.mu.Lock()
-			ready := g.running && g.wgOK
-			g.mu.Unlock()
-			if !ready || mihomoVersion() == "" {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			if _, err := current(); err != nil {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
+		if r.URL.Query().Get("gateway") == "1" && !g.gatewayReady() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
 		w.WriteHeader(200)
 	})

@@ -62,10 +62,9 @@ start_docker() {
     service docker start || true
   fi
 }
-install_docker_official() {
-  local script
+install_docker_official() (
   script=$(mktemp)
-  trap 'rm -f -- "$script"' RETURN
+  trap 'rm -f -- "$script"' EXIT
   curl -fsSL https://get.docker.com -o "$script"
   if [[ -n ${DOCKER_INSTALL_MIRROR:-} ]]; then
     sh "$script" --mirror "$DOCKER_INSTALL_MIRROR"
@@ -73,7 +72,7 @@ install_docker_official() {
     sh "$script"
   fi
   start_docker
-}
+)
 if ! docker compose version >/dev/null 2>&1; then
   if command -v apt-get >/dev/null && ask "未检测到 Docker 或 Compose v2 插件。尝试自动安装？"; then
     apt-get update
@@ -143,6 +142,16 @@ else
 fi
 source "$tmp/access.sh"
 first_install=false
+initializing=false
+[[ ! -e .env || -f .install-pending ]] && initializing=true
+finish_setup=$initializing
+# 首装在就绪前中断会留下标记。网关已能使用时按已有安装升级，失败才能回退。
+if [[ -f .install-pending && -f .env && -f compose.yaml ]] &&
+   docker compose --project-directory "$dir" --env-file .env -p cn-link -f compose.yaml exec -T cn-link \
+     wget -q -T 3 -O /dev/null 'http://127.0.0.1:8080/ready?gateway=1' </dev/null >/dev/null 2>&1; then
+  rm -f .install-pending
+  initializing=false
+fi
 old_ip=''
 old_web=8080
 old_mode=local
@@ -174,6 +183,11 @@ if [[ ! -e .env ]]; then
 else
   echo "保留已有网关配置和数据卷，重建会短暂中断 VPN。"
   host=$(read_env_val WG_HOST)
+  wg=$(read_env_val WG_PORT)
+  wg=${wg:-51820}
+  if [[ -n ${WG_PORT:-} && $WG_PORT != "$wg" ]]; then
+    echo "已有安装沿用 $dir/.env 中的 WG_PORT=$wg，本次传入的 $WG_PORT 未生效。" >&2
+  fi
   old_ip=$(read_env_val WEB_PUBLIC_IP)
   old_web=$(read_env_val WEB_PORT)
   old_web=${old_web:-8080}
@@ -266,7 +280,7 @@ MENU
     web=$cand
     web_bind=127.0.0.1
     [[ $web_mode == public ]] && web_bind=0.0.0.0
-    if ($first_install || [[ $web != "$old_web" ]]) && port_in_use tcp "$web" "$web_bind"; then
+    if ($initializing || [[ $web != "$old_web" ]]) && port_in_use tcp "$web" "$web_bind"; then
       echo "检测到宿主机端口 $web/TCP 已被占用（1Panel 或其他服务可能正在使用它）。" >&2
       ask "仍要使用 $web/TCP 吗？" || continue
     fi
@@ -278,12 +292,12 @@ if [[ $web_mode == public && -z $public_ip ]]; then
   die "公网访问模式需要填写 VPS 的公网 IPv4 地址（WEB_PUBLIC_IP）。"
 fi
 if ! $interactive; then
-  if $first_install && port_in_use udp "$wg" 0.0.0.0; then
+  if $initializing && port_in_use udp "$wg" 0.0.0.0; then
     echo "警告：检测到宿主机端口 $wg/UDP 可能已被占用。" >&2
   fi
   web_bind=127.0.0.1
   [[ $web_mode == public ]] && web_bind=0.0.0.0
-  if ($first_install || [[ $web != "$old_web" ]]) && port_in_use tcp "$web" "$web_bind"; then
+  if ($initializing || [[ $web != "$old_web" ]]) && port_in_use tcp "$web" "$web_bind"; then
     echo "警告：检测到宿主机端口 $web/TCP 可能已被占用。" >&2
   fi
 fi
@@ -352,7 +366,8 @@ if [[ -n $source_dir ]]; then
     docker tag cn-link-cn-link:latest cn-link-cn-link:rollback
     local_rollback=true
   fi
-  docker build -t cn-link-cn-link:latest "$source_dir"
+  app_img=cn-link-cn-link:latest
+  docker build -t "$app_img" "$source_dir"
 else
   app_img="ghcr.io/cian-jiang/cn-link:$VERSION"
   pulled_app=false
@@ -369,8 +384,26 @@ else
   fi
 fi
 mkdir -p maintenance
+if $first_install; then touch .install-pending; fi
 if [[ -f compose.yaml ]]; then cp compose.yaml compose.previous.yaml; fi
 if [[ -f .env ]]; then cp .env "$tmp/previous.env"; fi
+backup=''
+db_files() {
+  docker run --rm --network=none --entrypoint sh --mount "type=volume,src=cn-link_state,dst=/data" \
+    --mount "type=bind,src=$backup,dst=/backup" "$app_img" -ec "$1"
+}
+# 新版会迁移数据库，旧版读不全迁移后的数据。停机后连同日志文件一起备份，供失败时放回。
+if ! $initializing && [[ -f compose.yaml ]] && docker volume inspect cn-link_state >/dev/null 2>&1; then
+  backup=$(mktemp -d "$dir/.upgrade-backup.XXXXXX")
+  env_file="$dir/.env"
+  echo "正在停止转发并备份数据库。"
+  if ! dc compose.yaml stop || ! db_files '[ ! -e /data/gateway.db ] || cp -a /data/gateway.db* /backup/'; then
+    rm -rf -- "$backup"
+    dc compose.yaml start || die "数据库备份失败，原服务也未能启动。配置和数据未改动，请检查 docker compose ps。"
+    die "数据库备份失败，已重新启动原服务，未做升级。请检查磁盘空间和 Docker。"
+  fi
+  if [[ ! -s $backup/gateway.db ]]; then rm -rf -- "$backup"; backup=''; fi
+fi
 mv "$tmp/compose.yaml" compose.yaml
 mv "$tmp/env" .env
 env_file="$dir/.env"
@@ -384,7 +417,18 @@ start_gateway() {
   return 1
 }
 if ! start_gateway; then
-  if ! $first_install && [[ -f $tmp/previous.env && -f compose.previous.yaml ]]; then
+  if ! $initializing && [[ -f $tmp/previous.env && -f compose.previous.yaml ]]; then
+    if [[ -n $backup ]]; then
+      # 先在数据卷内备好副本再替换，磁盘写满时不会丢掉现有数据库。
+      if dc compose.yaml stop && db_files 'rm -rf /data/.restore; mkdir /data/.restore
+        cp -a /backup/gateway.db* /data/.restore/ || { rm -rf /data/.restore; exit 1; }
+        rm -f /data/gateway.db /data/gateway.db-journal /data/gateway.db-wal /data/gateway.db-shm
+        mv /data/.restore/* /data/; rmdir /data/.restore'; then
+        rm -rf -- "$backup"
+      else
+        echo "未能放回升级前的数据库，副本保留在 $backup。" >&2
+      fi
+    fi
     if $local_rollback; then
       docker tag cn-link-cn-link:rollback cn-link-cn-link:latest || true
     fi
@@ -393,23 +437,24 @@ if ! start_gateway; then
     dc compose.yaml up -d --no-build --pull never --force-recreate || die "未能恢复原服务，请检查 docker compose ps。"
     die "网关启动失败，已恢复原配置并重新启动，请检查端口占用。"
   fi
-  if $first_install; then
+  if $initializing; then
     dc compose.yaml logs --tail 20 cn-link >&2 || true
     dc compose.yaml down --remove-orphans >/dev/null 2>&1 || true
-    rm -f compose.yaml .env
-    die "首次启动网关未就绪，已清理未完成的配置，请排查上方日志或端口占用后重试。"
+    die "首次启动网关未就绪，已保留 $dir/.env 和数据卷。请检查日志和端口占用，再运行安装器续装。初始密码见 .env。如需换 WireGuard 端口，请改 .env 的 WG_PORT 后重跑。若网关曾经启动，登录后同步修改网页的对外端口。"
   fi
   die "网关未就绪，执行 cd $dir && docker compose logs --tail 30 cn-link 检查。"
 fi
+if [[ -n $backup ]]; then rm -rf -- "$backup"; fi
 mv "$tmp/updater.py" "$tmp/access.sh" maintenance/
 if [[ $fw_env == 1 ]]; then
-  if $first_install; then
+  if $finish_setup; then
     open_port "$wg" udp || echo "请手动核对主机防火墙 $wg/UDP。" >&2
   fi
-  if [[ -n $public_ip && ( -z $old_ip || $web != "$old_web" ) ]]; then
+  if [[ -n $public_ip && ( $finish_setup == true || -z $old_ip || $web != "$old_web" ) ]]; then
     open_port "$web" tcp || echo "请手动核对主机防火墙 $web/TCP。" >&2
   fi
 fi
+rm -f .install-pending
 if [[ -n $old_ip && ( -z $public_ip || $web != "$old_web" ) ]]; then
   echo "已取消后台原公网端口映射。请核对旧的 $old_web/TCP 防火墙和安全组规则。"
 fi
@@ -441,7 +486,7 @@ if [[ $web_mode == proxy ]]; then
   echo "后台仅监听本机 http://127.0.0.1:$web，请在 1Panel / OpenResty / Nginx / Caddy 中配置 HTTPS 反向代理："
   echo "  - 代理目标：http://127.0.0.1:$web（若反代运行在容器内，需使用 host 网络或可访问宿主机的网络）"
   echo "  - 请求头：确保转发 X-Forwarded-Proto（如 \$scheme），以便登录 Cookie 启用 Secure 标记"
-  echo "  - 建议项：允许请求体至少 10M（支持导入最大 8 MiB 订阅文件），可选将 /ready 返回 404"
+  echo "  - 建议项：允许请求体至少 10M（支持导入最大 8 MiB 订阅文件）。恢复更大的备份时调到 130M，或改走 SSH 隧道。可选将 /ready 返回 404"
   echo "  - 域名提示：若使用 CDN（如 Cloudflare），WireGuard 连接地址（WG_HOST）请勿开启代理，需使用直连解析或公网 IPv4"
   echo "也可随时通过 SSH 隧道维护：ssh -N -L 18080:127.0.0.1:$web user@你的VPS地址"
 elif [[ -n $public_ip ]]; then
@@ -454,7 +499,7 @@ else
   echo "后台仅监听本机。请在自己的电脑执行 ssh -N -L 18080:127.0.0.1:$web user@你的VPS地址"
   echo "浏览器打开 http://127.0.0.1:18080"
 fi
-if $first_install; then
+if $finish_setup; then
   echo "初始密码保存在 $dir/.env。先导入订阅并加入候选，再创建 VPN 客户端。"
 else
   echo "已有管理员密码、订阅和客户端配置均已保留。"

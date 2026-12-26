@@ -152,8 +152,10 @@ func (g *gateway) offline(err error) {
 		g.event("网关未就绪，已暂停转发")
 	}
 	log.Printf("gateway: %v", err)
+	g.beginCheckReload()
 	g.running = false
-	g.active = reject
+	g.pauseExit()
+	g.setActive(reject)
 	g.fault = "网关未就绪，正在重试"
 	g.revision++
 }
@@ -239,8 +241,14 @@ func (g *gateway) applyExit(target, reason string) error {
 		return err
 	}
 	if target != prev {
-		g.event(reason + " · " + g.cfg.label(prev) + " → " + g.cfg.label(target))
-		g.active = target
+		if prev == reject && target == g.diagnostic.paused && reason == "出口切换" {
+			// Resuming the same exit must not hide why it was last chosen.
+			g.event("重新加载后恢复出口 · " + g.cfg.label(target))
+		} else {
+			g.switchEvent(reason + " · " + g.cfg.label(prev) + " → " + g.cfg.label(target))
+		}
+		g.diagnostic.paused = ""
+		g.setActive(target)
 		if prev == direct {
 			g.lastResult = time.Time{}
 		}
@@ -268,9 +276,30 @@ func (g *gateway) applyExit(target, reason string) error {
 	}
 	return nil
 }
+func (g *gateway) gatewayReady() bool {
+	g.mu.Lock()
+	c, active, ready := g.cfg, g.active, g.running && g.wgOK
+	g.mu.Unlock()
+	if !ready || mihomoVersion() == "" {
+		return false
+	}
+	if _, err := checkWireguard(c); err != nil {
+		return false
+	}
+	actual, err := current()
+	return err == nil && actual == active
+}
+
 func (g *gateway) reconcile() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.checkpointUsage()
+	if g.wgOK {
+		if _, err := checkWireguard(g.cfg); err != nil {
+			g.wgOK = false
+			g.offline(err)
+		}
+	}
 	if !g.wgOK {
 		if err := initNetwork(); err != nil {
 			g.offline(err)
@@ -287,14 +316,17 @@ func (g *gateway) reconcile() {
 		g.wgOK = true
 	}
 	if !g.running {
-		if err := loadCore(g.cfg); err != nil {
+		g.beginCheckReload()
+		err := loadCore(g.cfg)
+		g.endCheckReload()
+		if err != nil {
 			g.offline(err)
 			return
 		}
 		g.running = true
 		g.retained = nil
 		g.resetStreaks()
-		g.active = reject
+		g.setActive(reject)
 		g.fault = ""
 		g.schedule()
 		g.lastProbe = time.Time{}
@@ -311,10 +343,11 @@ func (g *gateway) reconcile() {
 			g.offline(err)
 			return
 		}
-		target := g.active
+		target, reason := g.active, "出口切换"
 		if target == direct && stale(g.lastResult, g.cfg) {
-			target = reject
+			target, reason = reject, "应急直连已到期"
 		} else if !g.permitted(target) {
+			reason = g.revokeReason(target)
 			if target != reject && target != direct && !g.overseas(target, tcpCheck) && slices.Contains(g.cfg.Order, target) {
 				g.pending = target
 			}
@@ -323,13 +356,14 @@ func (g *gateway) reconcile() {
 		} else if g.cfg.Settings.Mainland {
 			g.schedule()
 		}
-		if err = g.apply(target); err != nil {
+		if err = g.applyExit(target, reason); err != nil {
 			g.offline(err)
 			return
 		}
 	}
 }
 func probe(id, target string) (int, bool) {
+	started := time.Now()
 	var result struct{ Delay int }
 	path := "/proxies/" + url.PathEscape(id) + "/delay?timeout=5000&url=" + url.QueryEscape(target) + "&expected=200-399"
 	err := core("GET", path, nil, &result)
@@ -337,7 +371,35 @@ func probe(id, target string) (int, bool) {
 		// A broken control channel must never count as a dead upstream.
 		return 0, err == controllerStatus(http.StatusGatewayTimeout) || err == controllerStatus(http.StatusServiceUnavailable)
 	}
-	return max(result.Delay, 1), true
+	// Mihomo reports a delay even for 4xx/5xx. Only the URL-specific
+	// history applies the expected status range.
+	var info struct {
+		Extra map[string]struct {
+			Alive   *bool
+			History []struct {
+				Time  time.Time
+				Delay *int
+			}
+		}
+	}
+	if result.Delay <= 0 || core("GET", "/proxies/"+url.PathEscape(id), nil, &info) != nil {
+		return 0, false
+	}
+	entry := info.Extra[target]
+	if entry.Alive == nil || len(entry.History) == 0 {
+		return 0, false
+	}
+	last := entry.History[len(entry.History)-1]
+	if last.Time.Before(started) || last.Delay == nil {
+		return 0, false
+	}
+	if !*entry.Alive && *last.Delay == 0 {
+		return 0, true
+	}
+	if !*entry.Alive || *last.Delay != result.Delay {
+		return 0, false
+	}
+	return result.Delay, true
 }
 
 type sample struct {
@@ -359,7 +421,7 @@ func probeTargets(id string, targets []string, check func(string, string) (int, 
 	return sample{0, known}
 }
 
-func (g *gateway) testNodes(ids []string, targets []string, rev uint64) map[string]sample {
+func (g *gateway) testNodes(ids []string, targets []string, rev, path uint64) map[string]sample {
 	results := map[string]sample{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -369,7 +431,7 @@ func (g *gateway) testNodes(ids []string, targets []string, rev uint64) map[stri
 		wg.Add(1)
 		go func() {
 			defer func() { <-slots; wg.Done() }()
-			result := g.checkDelay(id, rev, targets)
+			result := g.checkDelay(id, rev, path, targets)
 			mu.Lock()
 			results[id] = result
 			mu.Unlock()

@@ -3,6 +3,7 @@ module cn-link
 go 1.27.5
 
 require (
+	filippo.io/age v1.4.0
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/metacubex/mihomo v1.19.36
 	github.com/metacubex/sing v0.5.11
@@ -16,6 +17,7 @@ require (
 )
 
 require (
+	filippo.io/hpke v0.4.0 // indirect
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/Yawning/aez v0.0.0-20211027044916-e49e68abd344 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect

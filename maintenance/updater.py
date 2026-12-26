@@ -394,23 +394,33 @@ class Worker:
             raise ValueError("更新未通过检查，已恢复原版本")
         return "更新完成，网关已就绪"
 
-    def web_plan(self, ip, port):
-        if not 1 <= port <= 65535:
-            raise ValueError("管理端口应为 1–65535")
-        fingerprint = ""
-        if ip:
-            if str(ipaddress.IPv4Address(ip)) != ip:
-                raise ValueError("请填写公网 IPv4")
-            fingerprint = run("bash", "maintenance/access.sh", "certificate", ip).split("=", 1)[1]
-        return dict(IP=ip, Port=port, Fingerprint=fingerprint)
+    def cert_fingerprint(self, ip, staged):
+        directory = ROOT/".local"/"https"
+        directory = (directory/"staging" if staged else directory)/ip
+        if not (directory/"server.key").is_file() or not (directory/"server.crt").is_file():
+            raise ValueError("证书已缺失，请重新预览")
+        return run("openssl", "x509", "-in", str(directory/"server.crt"),
+                   "-noout", "-fingerprint", "-sha256").split("=", 1)[1]
 
-    def backup_cert(self, ip):
+    def apply_staged_cert(self, ip):
+        tls_dir = ROOT/".local"/"https"/ip
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        staging = tls_dir.parent/"staging"/ip
+        for name in ("server.key", "server.crt"):
+            (staging/name).replace(tls_dir/name)
+        staging.rmdir()
+
+    def backup_cert(self, ip, original_env=None):
         tls_dir = ROOT/".local"/"https"/ip
         if self.cert_backup.exists():
             shutil.rmtree(self.cert_backup)
         self.cert_backup.mkdir(mode=0o700)
         for name in ("server.key", "server.crt"):
-            shutil.copy2(tls_dir/name, self.cert_backup/name)
+            if (tls_dir/name).is_file():
+                shutil.copy2(tls_dir/name, self.cert_backup/name)
+        # One recovery marker covers both files and the port mapping.
+        if original_env is not None:
+            (self.cert_backup/"previous.env").write_text(original_env)
         tmp = self.cert_backup_meta.with_suffix(".tmp")
         tmp.write_text(json.dumps({"ip": ip}))
         tmp.replace(self.cert_backup_meta)
@@ -427,12 +437,17 @@ class Worker:
             self.write_env(self.web_backup.read_text())
         if self.cert_backup_meta.exists():
             meta = json.loads(self.cert_backup_meta.read_text())
+            previous_env = self.cert_backup/"previous.env"
+            if previous_env.is_file():
+                self.write_env(previous_env.read_text())
             tls_dir = ROOT/".local"/"https"/meta["ip"]
             tls_dir.mkdir(parents=True, exist_ok=True)
             for name in ("server.key", "server.crt"):
                 src = self.cert_backup/name
                 if src.is_file():
                     shutil.copy2(src, tls_dir/name)
+                else:
+                    (tls_dir/name).unlink(missing_ok=True)
         self.restart("cn-link")
         if self.web_backup.exists():
             self.web_backup.unlink()
@@ -463,26 +478,23 @@ class Worker:
         if ip != self.env_value("WEB_PUBLIC_IP") or str(port) != (self.env_value("WEB_PORT") or "8080"):
             raise ValueError("仅可为当前公网 HTTPS 入口续签证书")
         if action == "prepare":
-            fp = run("bash", "maintenance/access.sh", "stage", ip).split("=", 1)[1]
+            run("bash", "maintenance/access.sh", "stage", ip)
+            fp = self.cert_fingerprint(ip, True)
             plan = dict(IP=ip, Port=port, Fingerprint=fp, Renew=True)
             self.publish(WebPlan=plan, WebMessage="", WebFailed=False)
             return "新证书已生成，请核对指纹后确认续签"
         plan = self.s.get("WebPlan")
         if not plan or not plan.get("Renew") or plan.get("IP") != ip or plan.get("Port") != port:
             raise ValueError("续签计划已变化，请重新预览")
-        tls_dir = ROOT/".local"/"https"/ip
-        staging = tls_dir/"staging"
-        if not (staging/"server.key").is_file() or not (staging/"server.crt").is_file():
-            raise ValueError("预生成证书已缺失，请重新预览")
+        if self.cert_fingerprint(ip, True) != plan["Fingerprint"]:
+            raise ValueError("证书已变化，请重新预览")
         confirmation = self.requests/"web-login"
         if confirmation.is_dir():
             confirmation.rmdir()
         self.backup_cert(ip)
         try:
             self.publish(WebChanging=True, WebMessage="正在更换证书并重启后台", WebFailed=False)
-            for name in ("server.key", "server.crt"):
-                (staging/name).replace(tls_dir/name)
-            shutil.rmtree(staging, ignore_errors=True)
+            self.apply_staged_cert(ip)
             self.restart("cn-link")
             self.publish(WebMessage="新证书已启用，请在 3 分钟内重新登录确认")
             deadline = time.monotonic() + 180
@@ -522,7 +534,7 @@ class Worker:
             fp = run("bash", "maintenance/access.sh", "renew", ip).split("=", 1)[1]
             self.restart("cn-link")
             self.clear_cert_backup()
-            self.publish(WebMessage=f"公网证书已自动续签，新指纹为 {fp}", WebFailed=False)
+            self.publish(WebPlan=None, WebMessage=f"公网证书已自动续签，新指纹为 {fp}", WebFailed=False)
         except Exception as exc:
             print("auto-renew:", type(exc).__name__, flush=True)
             try:
@@ -535,11 +547,17 @@ class Worker:
     def change_web(self, action, ip, port):
         if self.pending.exists() or self.web_backup.exists() or self.cert_backup_meta.exists():
             raise ValueError("上次任务尚未恢复，请检查助手日志")
-        plan = self.web_plan(ip, port)
+        if not 1 <= port <= 65535 or (ip and str(ipaddress.IPv4Address(ip)) != ip):
+            raise ValueError("无效的管理入口参数")
         if action == "prepare":
+            staged = bool(ip) and run("bash", "maintenance/access.sh", "preview", ip) == "staged"
+            fp = self.cert_fingerprint(ip, staged) if ip else ""
+            plan = dict(IP=ip, Port=port, Fingerprint=fp, Staged=staged)
             self.publish(WebPlan=plan, WebMessage="", WebFailed=False)
             return "管理入口已准备好，等待确认"
-        if self.s.get("WebPlan") != plan:
+        plan = self.s.get("WebPlan")
+        if (not plan or plan.get("Renew") or plan["IP"] != ip or plan["Port"] != port
+                or (ip and self.cert_fingerprint(ip, plan["Staged"]) != plan["Fingerprint"])):
             raise ValueError("入口或证书已变化，请重新预览")
         # Replace only installer-owned web access settings. Keep unrelated lines
         # verbatim, and drop WEB_ACCESS_MODE when switching to direct public HTTPS.
@@ -554,11 +572,16 @@ class Worker:
         confirmation = self.requests/"web-login"
         if confirmation.is_dir():
             confirmation.rmdir()
-        tmp = self.web_backup.with_suffix(".tmp")
-        tmp.write_text(original)
-        tmp.replace(self.web_backup)
+        if plan["Staged"]:
+            self.backup_cert(ip, original)
+        else:
+            tmp = self.web_backup.with_suffix(".tmp")
+            tmp.write_text(original)
+            tmp.replace(self.web_backup)
         try:
             self.publish(WebChanging=True, WebMessage="正在切换管理入口", WebFailed=False)
+            if plan["Staged"]:
+                self.apply_staged_cert(ip)
             self.write_env(staged)
             self.restart("cn-link")
             target = "8443" if ip else "8080"
@@ -581,7 +604,10 @@ class Worker:
                         raise TimeoutError("No login at the new address")
                     time.sleep(1)
                 confirmation.rmdir()
-            self.web_backup.unlink()
+            if plan["Staged"]:
+                self.clear_cert_backup()
+            else:
+                self.web_backup.unlink()
         except Exception:
             self.restore_web()
             raise ValueError(self.s["WebMessage"])

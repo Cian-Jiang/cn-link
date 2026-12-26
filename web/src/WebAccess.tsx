@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Globe, ArrowUpRight, RefreshCw, Settings2 } from "lucide-react";
 import { request, type WebSettings } from "./api";
 
@@ -30,10 +30,6 @@ export function WebAccess({
   const [renewMode, setRenewMode] = useState(false);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
-  const reloadRef = useRef(reload);
-  useEffect(() => {
-    reloadRef.current = reload;
-  }, [reload]);
   useEffect(() => {
     setPublicMode(!!a.IP);
     setIP(a.IP || (/^[\d.]+$/.test(host) ? host : ""));
@@ -53,19 +49,14 @@ export function WebAccess({
     ? a.Plan?.Renew && a.Plan.IP === a.IP && a.Plan.Port === a.Port
       ? a.Plan
       : null
-    : a.Plan && !a.Plan.Renew && a.Plan.IP === target && a.Plan.Port === Number(port)
+    : a.Plan &&
+        !a.Plan.Renew &&
+        a.Plan.IP === target &&
+        a.Plan.Port === Number(port)
       ? a.Plan
       : null;
-  const preparing = phase === "preview" && !plan && (!a.Failed || a.Busy || sending);
-  const needPoll =
-    a.Busy || a.Changing || phase === "apply" || (phase === "preview" && !plan && !a.Failed);
-  useEffect(() => {
-    if (!needPoll) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void reloadRef.current();
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [needPoll]);
+  const preparing =
+    phase === "preview" && !plan && (!a.Failed || a.Busy || sending);
   const waiting = phase === "apply" && (!a.Failed || a.Busy);
   const locked = !a.Available || a.Busy || sending;
   const daysLeft = a.CertExpires
@@ -105,7 +96,7 @@ export function WebAccess({
     }
   }
   return (
-    <section className="web-access">
+    <section id="access" className="web-access">
       <header>
         <h2>后台访问</h2>
         <Globe />
@@ -137,15 +128,16 @@ export function WebAccess({
             <span>
               到期前 30 天自动续签证书
               <p>
-                开启后助手将在证书剩余不足 30
-                天时自动换新证书并重启后台。换证后 SHA-256
-                指纹会变化，下次访问需重新核对信任。
+                开启后助手将在证书剩余不足 30 天时自动换新证书并重启后台。换证后
+                SHA-256 指纹会变化，下次访问需重新核对信任。
               </p>
             </span>
           </label>
         </>
       )}
-      {!a.Available && <p>请先启用新版宿主机助手，才能修改访问方式、端口和续签证书。</p>}
+      {!a.Available && (
+        <p>请先启用新版宿主机助手，才能修改访问方式、端口和续签证书。</p>
+      )}
       {a.Message && (
         <p role="status" className={a.Failed ? "bad" : ""}>
           {a.Message}
@@ -233,7 +225,9 @@ export function WebAccess({
                     address(plan.IP, plan.Port)
                   )}
                 </p>
-                <p>{plan.Renew ? "新证书 SHA-256 指纹" : "证书 SHA-256 指纹"}</p>
+                <p>
+                  {plan.Renew ? "新证书 SHA-256 指纹" : "证书 SHA-256 指纹"}
+                </p>
                 <code>{plan.Fingerprint}</code>
                 <p>
                   {plan.Renew

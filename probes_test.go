@@ -1,9 +1,14 @@
 package main
 
 import (
+	"fmt"
+	"io"
+	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestProbeTargets(t *testing.T) {
@@ -70,5 +75,81 @@ func TestProbeSettings(t *testing.T) {
 	defer g.db.Close()
 	if !slices.Equal(c.Settings.Probes, g.cfg.Settings.Probes) {
 		t.Fatal("custom list not restored")
+	}
+}
+
+func probeHistory(target string, alive bool, delay int, at time.Time) string {
+	return fmt.Sprintf(`{"extra":{%q:{"alive":%t,"history":[{"time":%q,"delay":%d}]}}}`, target, alive, at.Format(time.RFC3339Nano), delay)
+}
+
+func TestProbeChecksURLSpecificHistory(t *testing.T) {
+	old := coreHTTP
+	t.Cleanup(func() { coreHTTP = old })
+	const first, second = "https://a.example/", "https://b.example/"
+	var target, body string
+	coreHTTP = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		data := body
+		if strings.HasSuffix(req.URL.Path, "/delay") {
+			if req.URL.Query().Get("expected") != "200-399" {
+				t.Fatal(req.URL)
+			}
+			target = req.URL.Query().Get("url")
+			data = `{"delay":7}`
+		} else if target == second {
+			data = probeHistory(second, true, 7, time.Now())
+		} else if body == "" {
+			data = probeHistory(first, false, 0, time.Now())
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})}
+	if got := probeTargets("a", []string{first}, probe); got != (sample{0, true}) {
+		t.Fatal(got)
+	}
+	if got := probeTargets("a", []string{first, second}, probe); got != (sample{7, true}) || target != second {
+		t.Fatal(got, target)
+	}
+	for _, body = range []string{"{}", probeHistory(second, true, 7, time.Now()), probeHistory(first, true, 7, time.Now().Add(-time.Minute))} {
+		if got := probeTargets("a", []string{first}, probe); got.known {
+			t.Fatal(got, body)
+		}
+	}
+}
+
+func TestDelayDispatchAcrossRestore(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		g, _ := schedulerGateway(t)
+		ids := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+		g.cfg.Settings.Probes = []string{"https://first.example/", "https://second.example/"}
+		started, release := make(chan struct{}, 18), make(chan struct{})
+		coreHTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			started <- struct{}{}
+			<-release
+			return &http.Response{StatusCode: 504, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		})}
+		done := make(chan error, 1)
+		go func() { done <- g.measure(ids, 0) }()
+		for range 8 {
+			waitStarted(t, started)
+		}
+		g.mu.Lock()
+		g.revision++
+		if restore {
+			g.beginCheckReload()
+			g.diagnostic.restoredPath = g.diagnostic.path
+			for _, id := range ids {
+				g.bumpGeneration(id, -1)
+			}
+			g.endCheckReload()
+		}
+		g.mu.Unlock()
+		close(release)
+		err := <-done
+		if restore {
+			if err != errInspectInterrupted || len(started) != 0 || len(g.health) != 0 {
+				t.Fatal("post-restore requests or writes", err, len(started), g.health)
+			}
+		} else if err != nil || len(started) != 10 || len(g.health) != len(ids) {
+			t.Fatal("reordering interrupted batch", err, len(started), len(g.health))
+		}
 	}
 }

@@ -91,6 +91,17 @@ func (g *gateway) permitted(id string) bool {
 	}
 	return slices.Contains(g.cfg.Order, id) && (!g.cfg.Settings.Mainland || g.country(id, tcpCheck) == "CN")
 }
+func (g *gateway) revokeReason(id string) string {
+	switch {
+	case id == direct:
+		return "已不允许应急直连"
+	case !slices.Contains(g.cfg.Order, id):
+		return "当前出口已不在候选"
+	case g.overseas(id, tcpCheck):
+		return "当前出口在境外"
+	}
+	return "当前出口缺少有效的大陆 TCP 结果"
+}
 func (g *gateway) udpOK(id string) bool {
 	s := g.cfg.Settings
 	if !s.Mainland || id == reject {
@@ -122,6 +133,13 @@ func (g *gateway) resetConfirm(id string, k int) {
 	}
 }
 
+// A check cut short by a reload is not an attempt.
+func (g *gateway) forgetInterrupted(id string, k int, err error) {
+	if errors.Is(err, errInspectInterrupted) || errors.Is(err, errInspectStopped) {
+		g.resetConfirm(id, k)
+	}
+}
+
 // Apply revocations before starting any potentially slow network operation.
 // This also runs during an outstanding check, without queuing another round.
 func (g *gateway) restrictLocked() {
@@ -132,10 +150,9 @@ func (g *gateway) restrictLocked() {
 		if g.cfg.Settings.Mainland && slices.Contains(g.cfg.Order, g.active) && !g.overseas(g.active, tcpCheck) {
 			g.pending = g.active
 		} else {
-			g.event("当前出口不再符合策略 · " + g.cfg.label(g.active))
 			g.pending = ""
 		}
-		if err := g.apply(reject); err != nil {
+		if err := g.applyExit(reject, g.revokeReason(g.active)); err != nil {
 			g.offline(err)
 		}
 		return
@@ -172,6 +189,7 @@ func (g *gateway) enforce() {
 	}
 }
 func (g *gateway) recordDelay(id string, h Health) {
+	g.recordSample(id, h)
 	g.health[id] = h
 	known := 0
 	if h.Known {
@@ -243,30 +261,40 @@ func takeDue(last *time.Time, seconds int64, at time.Time) bool {
 	return true
 }
 
-// The foreground job owns failure streaks. Concurrent background jobs can
-// share its network request, but cannot cast an extra vote for a failure.
+// The foreground job owns failure streaks. Background successes count towards
+// recovery, but a network request shared by several jobs counts only once.
 func (g *gateway) scheduledCheck(id string, rev uint64, targets []string, foreground bool) Health {
 	g.mu.Lock()
 	ready := g.running && rev == g.revision
-	generation := g.delayGeneration(id)
+	generation, path := g.delayGeneration(id), g.diagnostic.path
 	g.mu.Unlock()
 	if !ready {
 		return Health{State: "unknown"}
 	}
-	result := g.checkDelay(id, rev, targets)
+	result := g.requestDelay(id, rev, path, targets)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.running || rev != g.revision || generation != g.delayGeneration(id) {
 		return Health{State: "unknown"}
 	}
 	h := g.health[id]
-	if foreground {
+	good := result.known && result.delay > 0
+	if !result.counted && (foreground || good) {
 		h = h.sample(result.delay, result.known)
+		result.counted = good
 	} else {
 		h = h.attempt(result.delay, result.known)
-		if !result.known {
-			h.State = "unknown"
+		if !h.ok() {
+			h.Success = 0
+			if !result.known {
+				h.State = "unknown"
+			} else if h.State == "recovering" {
+				h.State = "down"
+			}
 		}
+	}
+	if !h.ok() {
+		delete(g.recovered, id)
 	}
 	g.recordDelay(id, h)
 	return h
@@ -274,6 +302,39 @@ func (g *gateway) scheduledCheck(id string, rev uint64, targets []string, foregr
 
 func (g *gateway) liveLocked(start string, rev uint64) bool {
 	return g.running && g.active == start && g.revision == rev
+}
+
+// Redo a bulk check that lost results. A reload has reset the streaks, so it
+// restarts at once. Otherwise wait one interval, so that repeated edits neither
+// restart it in a loop nor turn one round into two consecutive ones.
+func (g *gateway) retryBulk(path uint64) {
+	s := g.cfg.Settings
+	if !s.Bulk || path < g.diagnostic.restoredPath {
+		return
+	}
+	g.lastBulk = time.Time{}
+	if path == g.diagnostic.path {
+		wait := min(int64(s.Interval), s.BulkEvery)
+		g.lastBulk = clock().Add(-time.Duration(s.BulkEvery-wait) * time.Second)
+	}
+}
+
+// With bulk checks only, a blocked line waits for the next one. Meanwhile use
+// a candidate that passed its latest check, never a failed or untested one.
+func (g *gateway) standby(order []string) string {
+	fallback := reject
+	for _, id := range order {
+		if h := g.health[id]; !h.ok() || h.blocked() {
+			continue
+		}
+		if g.permitted(id) {
+			return id
+		}
+		if fallback == reject && g.cfg.Settings.OnUse && !g.overseas(id, tcpCheck) {
+			fallback = id
+		}
+	}
+	return fallback
 }
 
 func (g *gateway) round(force bool) {
@@ -290,7 +351,7 @@ func (g *gateway) round(force bool) {
 		g.mu.Unlock()
 		return
 	}
-	rev, start := g.revision, g.active
+	rev, start, path := g.revision, g.active, g.diagnostic.path
 	pos := slices.Index(c.Order, start)
 	at := clock()
 	current := s.Monitor && takeDue(&g.lastProbe, int64(s.Interval), at)
@@ -343,9 +404,22 @@ func (g *gateway) round(force bool) {
 			order = append([]string{c.Last}, slices.DeleteFunc(slices.Clone(order), func(id string) bool { return id == c.Last })...)
 		}
 		for _, id := range order {
+			if !monitor && (s.Monitor || s.Bulk) {
+				g.mu.Lock()
+				h := g.health[id]
+				spare := g.standby(order)
+				g.mu.Unlock()
+				if h.blocked() {
+					if s.Monitor || !s.Failover {
+						return
+					}
+					target = spare
+					break
+				}
+			}
 			if monitor || s.Monitor {
 				h := check(id)
-				if !h.ok() || h.State != "up" {
+				if !h.ready() {
 					if !s.Failover {
 						break
 					}
@@ -370,15 +444,24 @@ func (g *gateway) round(force bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.liveLocked(start, rev) {
+		if bulk {
+			g.retryBulk(path)
+		}
 		return
 	}
 	if monitor && target == direct {
 		g.lastResult = clock()
 	}
 	if !g.permitted(target) {
+		if target == start {
+			reason = g.revokeReason(start)
+		}
 		target = reject
 	}
 	if target != start {
+		if start != reject && target != reject && reason == "出口切换" && s.Mainland && s.UDPMode == "prefer" && !g.udpOK(start) {
+			reason = "优先使用已确认的国内 UDP 出口"
+		}
 		if err := g.applyExit(target, reason); err != nil {
 			g.offline(err)
 			return
@@ -402,8 +485,18 @@ func (g *gateway) round(force bool) {
 		go func() {
 			defer func() { g.mu.Lock(); g.bulkRunning = false; g.mu.Unlock() }()
 			for _, id := range c.Order {
-				if !skip[id] {
-					g.scheduledCheck(id, rev, s.Probes, false)
+				if skip[id] {
+					continue
+				}
+				g.scheduledCheck(id, rev, s.Probes, false)
+				g.mu.Lock()
+				lost := rev != g.revision
+				if lost {
+					g.retryBulk(path)
+				}
+				g.mu.Unlock()
+				if lost {
+					return
 				}
 			}
 		}()
@@ -412,6 +505,9 @@ func (g *gateway) round(force bool) {
 
 func (g *gateway) checkRecovery(ids []string, start string, rev uint64, s Settings, checked map[string]Health, bulk bool) {
 	defer func() { g.mu.Lock(); g.restoring = false; g.mu.Unlock() }()
+	g.mu.Lock()
+	path := g.diagnostic.path
+	g.mu.Unlock()
 	for _, id := range ids {
 		h, ok := checked[id]
 		if !ok {
@@ -419,6 +515,9 @@ func (g *gateway) checkRecovery(ids []string, start string, rev uint64, s Settin
 		}
 		g.mu.Lock()
 		if rev != g.revision || !g.running {
+			if bulk {
+				g.retryBulk(path)
+			}
 			g.mu.Unlock()
 			return
 		}
@@ -457,14 +556,33 @@ func (g *gateway) checkRecovery(ids []string, start string, rev uint64, s Settin
 	}
 }
 
-func (g *gateway) checkDelay(id string, rev uint64, targets []string) sample {
+type delayResult struct {
+	sample
+	counted bool // guarded by the gateway lock
+}
+
+func (g *gateway) checkDelay(id string, rev, path uint64, targets []string) sample {
+	return g.requestDelay(id, rev, path, targets).sample
+}
+
+func (g *gateway) requestDelay(id string, rev, path uint64, targets []string) *delayResult {
 	g.mu.Lock()
 	generation := g.delayGeneration(id)
 	g.mu.Unlock()
 	v, _, _ := g.checks.Do(fmt.Sprintf("delay/%d/%d/%s", rev, generation, id), func() (any, error) {
-		return probeTargets(id, targets, probe), nil
+		// Slots and earlier URLs may have delayed dispatch past a reload.
+		// A harmless reorder changes the revision, but not the proxy path.
+		return &delayResult{sample: probeTargets(id, targets, func(id, target string) (int, bool) {
+			g.mu.Lock()
+			valid := g.running && g.diagnostic.path == path
+			g.mu.Unlock()
+			if !valid {
+				return 0, false
+			}
+			return probe(id, target)
+		})}, nil
 	})
-	return v.(sample)
+	return v.(*delayResult)
 }
 
 // Only ordinary connectivity failover checks further candidates on demand.
@@ -487,9 +605,10 @@ func (g *gateway) settle(target, start string, rev uint64, monitor bool, check f
 	}
 	g.mu.Unlock()
 
+	spare := false
 	if failover {
 		for _, id := range order {
-			if check(id).ok() && g.prepare(id, rev) {
+			if check(id).ready() && g.prepare(id, rev) {
 				target = id
 				break
 			}
@@ -497,19 +616,27 @@ func (g *gateway) settle(target, start string, rev uint64, monitor bool, check f
 		if target == reject {
 			return reject
 		}
-	} else if start == reject && s.Monitor {
+	} else if start == reject && (s.Monitor || s.Bulk) {
 		// Do not restore a failed line on the next maintenance tick merely
 		// because it still has valid region evidence.
 		g.mu.Lock()
 		h := g.health[target]
 		pending := g.pending != ""
 		g.mu.Unlock()
-		if !pending {
+		if !pending || h.blocked() {
 			if monitor {
 				h = check(target)
 			}
-			if h.Fail > 0 || h.State == "down" || h.State == "recovering" || h.State == "unknown" {
-				if !monitor || !s.Failover || h.Fail < 2 && h.State != "down" {
+			if h.blocked() && !monitor && !s.Monitor && s.Failover {
+				g.mu.Lock()
+				target = g.standby(order)
+				g.mu.Unlock()
+				if target == reject {
+					return reject
+				}
+				spare = true
+			} else if h.blocked() {
+				if !monitor || !s.Failover || h.Fail < 2 && h.State != "down" && h.State != "recovering" {
 					return reject
 				}
 				return g.settle(reject, start, rev, monitor, check, true)
@@ -526,17 +653,22 @@ func (g *gateway) settle(target, start string, rev uint64, monitor bool, check f
 		if s.OnUse && !g.overseas(target, tcpCheck) && g.confirm.tcpID != target {
 			g.confirm.tcpID = target
 			g.mu.Unlock()
-			_ = inspectExit(g, target, tcpCheck, rev)
+			err := inspectExit(g, target, tcpCheck, rev)
 			g.mu.Lock()
+			g.forgetInterrupted(target, tcpCheck, err)
 			if !g.liveLocked(start, rev) {
 				g.mu.Unlock()
 				return reject
 			}
 		}
 		if !g.permitted(target) {
+			if spare {
+				g.mu.Unlock()
+				return reject
+			}
 			target = reject
 			for _, id := range order {
-				if g.permitted(id) {
+				if g.permitted(id) && (!(s.Monitor || s.Bulk) || !g.health[id].blocked()) {
 					target = id
 					break
 				}
@@ -553,8 +685,9 @@ func (g *gateway) settle(target, start string, rev uint64, monitor bool, check f
 		if g.confirm.quicID != target {
 			g.confirm.quicID = target
 			g.mu.Unlock()
-			_ = inspectExit(g, target, quicCheck, rev)
+			err := inspectExit(g, target, quicCheck, rev)
 			g.mu.Lock()
+			g.forgetInterrupted(target, quicCheck, err)
 			if !g.liveLocked(start, rev) || !g.permitted(target) {
 				g.mu.Unlock()
 				return reject
@@ -628,7 +761,7 @@ func (g *gateway) settleUDP(target, start string, rev uint64, monitor bool, chec
 		allowed := id != target && g.permitted(id) && g.udpOK(id)
 		g.mu.Unlock()
 		// scheduledCheck takes the gateway lock itself.
-		if !allowed || monitor && !check(id).ok() {
+		if !allowed || (s.Monitor || s.Bulk) && (!monitor || !check(id).ready()) {
 			continue
 		}
 		g.mu.Lock()

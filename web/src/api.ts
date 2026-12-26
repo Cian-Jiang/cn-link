@@ -46,7 +46,15 @@ export type Health = {
   Success?: number;
   Fail?: number;
 };
+export type Period = "24h" | "7d" | "30d";
 export type NodeInfo = {
+  Group: number;
+  Note: string;
+  Favorite: boolean;
+  Stats: Record<
+    Period,
+    { Samples: number; Successes: number; Failures: number; Seconds: number }
+  >;
   Original: string;
   Provider: string;
   Checks: {
@@ -84,6 +92,14 @@ export type NodeFilter = {
   Paused: boolean;
 };
 export type Feed = {
+  Changes?: {
+    Added: string[] | null;
+    Removed: string[] | null;
+    Changed: string[] | null;
+    Joined: string[] | null;
+    Lost: string[] | null;
+    ActiveImpact: string;
+  } | null;
   Pending: number;
   ID: string;
   Name: string;
@@ -115,7 +131,11 @@ export type WebSettings = {
   CertFingerprint: string;
   AutoRenew: boolean;
 };
+export const pageKeys = ["overview", "vpn", "nodes", "settings"] as const;
 export type State = {
+  Page: (typeof pageKeys)[number];
+  CanUndo: boolean;
+  LastSwitch: { At: number; Message: string };
   WebAccess: WebSettings;
   DefaultDNS: string[];
   UDPBlocked: boolean;
@@ -133,11 +153,15 @@ export type State = {
   Probing: boolean;
   Fault: string;
 };
-export async function request(op: string, data?: unknown) {
+export async function request(
+  op: string,
+  data?: unknown,
+  signal?: AbortSignal,
+) {
   const res = await fetch(
     "/api/" + op,
     data === undefined
-      ? {}
+      ? { signal }
       : {
           method: "POST",
           headers:

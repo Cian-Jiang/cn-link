@@ -146,6 +146,8 @@ func (m *inspectCore) RoundTrip(req *http.Request) (*http.Response, error) {
 	status := 200
 	path := req.URL.Path
 	switch {
+	case path == "/dns/query":
+		body = `{"Status":0,"Answer":[{"type":1}]}`
 	case strings.HasSuffix(path, "/delay"):
 		body = `{"delay":5}`
 	case req.Method == "PUT" && strings.HasPrefix(path, "/proxies/"):
@@ -166,6 +168,10 @@ func (m *inspectCore) RoundTrip(req *http.Request) (*http.Response, error) {
 		body = `{"connections":[{"id":"biz","metadata":{"type":"Tun","network":"udp","destinationPort":"443"}},{"id":"dns","metadata":{"type":"Tun","network":"udp","destinationPort":"53"}},{"id":"tcp","metadata":{"type":"Tun","network":"tcp","destinationPort":"443"}},{"id":"check","metadata":{"type":"Socks5","network":"udp","destinationPort":"443"}}]}`
 	case req.Method == "GET" && strings.HasPrefix(path, "/proxies/"):
 		groupName := strings.TrimPrefix(path, "/proxies/")
+		if groupName != group && groupName != diagGroup {
+			body = probeHistory("https://probe.example/", true, 5, time.Now())
+			break
+		}
 		now := m.business
 		if groupName == diagGroup {
 			now = m.check
@@ -508,7 +514,7 @@ func TestInspectKeepsResultAfterManualSelect(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	tcp.started, tcp.hang, tcp.ip["a"] = started, release, ipUS
 	done := make(chan error, 1)
-	go func() { done <- g.inspect("a", tcpCheck, 1) }()
+	go func() { done <- g.inspect("a", tcpCheck, g.revision) }()
 	waitStarted(t, started)
 	if err := g.use("b"); err != nil {
 		t.Fatal(err)
@@ -540,7 +546,7 @@ func TestInspectKeepsResultAfterManualSelect(t *testing.T) {
 	started2, release2 := make(chan struct{}), make(chan struct{})
 	udp2.started, udp2.hang, udp2.ip["a"] = started2, release2, ipUS
 	done2 := make(chan error, 1)
-	go func() { done2 <- g2.inspect("a", udpCheck, 1) }()
+	go func() { done2 <- g2.inspect("a", udpCheck, g2.revision) }()
 	waitStarted(t, started2)
 	if err := g2.use("b"); err != nil {
 		t.Fatal(err)
@@ -1009,6 +1015,92 @@ func TestInspectOverseasWritesExclusionOnce(t *testing.T) {
 	for _, e := range g.events {
 		if strings.Contains(e.Message, "地区排除") && strings.Contains(e.Message, ipUS) {
 			t.Fatalf("mainland off recorded exclusion: %v", g.events)
+		}
+	}
+}
+
+func TestOnUseCheckRetriesAfterReload(t *testing.T) {
+	for _, k := range []int{tcpCheck, quicCheck} {
+		g, _, tcp, _ := inspectGateway(t, "a", "b")
+		stubInstall(t, g)
+		probe := tcp
+		if k == quicCheck {
+			probe = &exitProbe{ip: map[string]string{}, err: map[string]error{}, core: tcp.core, kind: "quic"}
+			queryExit[quicCheck] = probe.query
+			saveCN(g, "a", true, true)
+		}
+		s := &g.cfg.Settings
+		s.Mainland, s.OnUse, s.OnUseUDP, s.OnUseQUIC, s.UDPMode = true, true, false, k == quicCheck, "block"
+		g.cfg.Order = []string{"a"}
+		g.active, g.cfg.Last = reject, "a"
+		started, release := make(chan struct{}), make(chan struct{})
+		probe.started, probe.hang = started, release
+		done := make(chan struct{})
+		go func() { g.round(true); close(done) }()
+		waitStarted(t, started)
+		if err := g.change("add-candidates", Action{Order: []string{"b"}}); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		<-done
+		g.round(true)
+		if g.active != "a" || probe.count() != 2 {
+			t.Fatal(kinds[k], g.active, probe.list())
+		}
+	}
+}
+
+func TestActivePlanSurvivesReload(t *testing.T) {
+	g, _, tcp, _ := inspectGateway(t, "a", "b")
+	stubInstall(t, g)
+	g.cfg.Order, g.cfg.Last = []string{"a"}, "a"
+	g.cfg.Settings.Plans[tcpCheck] = Plan{Enabled: true, Every: 86400, Scope: "active"}
+	started, release := make(chan struct{}), make(chan struct{})
+	tcp.started, tcp.hang = started, release
+	g.background()
+	waitStarted(t, started)
+	if err := g.change("add-candidates", Action{Order: []string{"b"}}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	waitInspectIdle(t, g)
+	g.round(true)
+	g.background()
+	waitInspectIdle(t, g)
+	if g.active != "a" || !slices.Equal(tcp.list(), []string{"a/tcp", "a/tcp"}) || g.cfg.Results["a"][tcpCheck].IP != ipCN {
+		t.Fatal(g.active, tcp.list(), g.cfg.Results["a"])
+	}
+}
+
+func TestDisabledDelaySourceStopsRestOfBatch(t *testing.T) {
+	for _, src := range []uint8{srcAdd, srcManual} {
+		g, core, _, _ := inspectGateway(t, "a", "b", "c", "d", "e", "f", "g", "h", "i")
+		g.cfg.Settings.OnAdd[0] = true
+		started, release := blockDelay(t, core)
+		jobs := map[string]checkJob{}
+		for _, id := range g.cfg.Order {
+			jobs[id] = checkJob{sources: [4]uint8{src}}
+		}
+		done := make(chan error, 1)
+		go func() { _, _, err := g.runChecks(g.cfg.Order, jobs, &[3]int{}); done <- err }()
+		for range 8 {
+			waitStarted(t, started)
+		}
+		s := g.cfg.Settings
+		s.OnAdd[0] = false
+		if err := g.change("policy", Action{Settings: s}); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		want := 8
+		if src == srcManual {
+			want = 9
+		}
+		if len(g.health) != want || len(started) != want-8 || len(g.queue) != 0 {
+			t.Fatal(src, len(g.health), len(started), g.queue)
 		}
 	}
 }
