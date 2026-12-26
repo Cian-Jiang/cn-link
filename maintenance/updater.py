@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -48,12 +49,56 @@ def version(tag):
     return tuple(map(int, tag[1:].split(".")))
 
 
-def latest(repo="MetaCubeX/mihomo"):
-    with urllib.request.urlopen(f"https://api.github.com/repos/{repo}/releases/latest", timeout=15) as r:
-        release = json.load(r)
-    if release["draft"] or release["prerelease"]:
-        raise ValueError("Not a stable release")
-    tag = release["tag_name"]
+class _FoundTag(Exception):
+    def __init__(self, tag):
+        self.tag = tag
+
+
+def _extract_release_tag(raw_url, repo):
+    path = urllib.parse.urlsplit(raw_url).path.rstrip("/")
+    m = re.search(rf"(?i)/{re.escape(repo)}/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$", path)
+    return m[1] if m else ""
+
+
+def latest(repo="MetaCubeX/mihomo", github_proxy=""):
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "cn-link-updater"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            release = json.load(r)
+        if release["draft"] or release["prerelease"]:
+            raise ValueError("Not a stable release")
+        tag = release["tag_name"]
+        version(tag)
+        return tag
+    except Exception:
+        if not github_proxy:
+            raise
+    proxy = github_proxy.strip().rstrip("/")
+    if not proxy.startswith(("https://", "http://")):
+        raise ValueError("Invalid GITHUB_PROXY scheme")
+
+    class _TagStopRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            tag = _extract_release_tag(newurl, repo)
+            if tag:
+                raise _FoundTag(tag)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_TagStopRedirect)
+    req = urllib.request.Request(
+        f"{proxy}/https://github.com/{repo}/releases/latest",
+        headers={"User-Agent": "cn-link-updater"},
+    )
+    try:
+        with opener.open(req, timeout=15) as r:
+            tag = _extract_release_tag(r.geturl(), repo)
+    except _FoundTag as found:
+        tag = found.tag
+    if not tag:
+        raise ValueError("Missing release tag in redirect")
     version(tag)
     return tag
 
@@ -118,8 +163,12 @@ class Worker:
         return os.environ.get(key, "").strip()
 
     def github_url(self, url):
-        proxy = self.env_value("GITHUB_PROXY").rstrip("/")
-        return f"{proxy}/{url}" if proxy else url
+        proxy = self.env_value("GITHUB_PROXY").strip().rstrip("/")
+        if proxy:
+            if not proxy.startswith(("https://", "http://")):
+                raise ValueError("Invalid GITHUB_PROXY scheme")
+            return f"{proxy}/{url}"
+        return url
 
     def pull_or_load_app(self, tag):
         image = APP_IMAGE + tag
@@ -170,13 +219,14 @@ class Worker:
     def check(self):
         errors = []
         self.publish(Latest="", AppLatest="", AppCurrent="", KernelInstalled="", KernelCandidate="", Checked=0)
+        proxy = self.env_value("GITHUB_PROXY")
         try:
-            self.publish(AppLatest=latest(APP_REPO))
+            self.publish(AppLatest=latest(APP_REPO, proxy))
             self.publish(AppCurrent=self.running_app()[0])
         except Exception:
             errors.append("无法检查 CN-Link 正式版或运行镜像")
         try:
-            self.publish(Latest=latest())
+            self.publish(Latest=latest(github_proxy=proxy))
         except Exception:
             errors.append("无法获取 Mihomo 正式版")
         if self.package:
@@ -263,7 +313,7 @@ class Worker:
     def update_app(self):
         tag = self.s["AppLatest"]
         old, info = self.running_app()
-        if not old or old != self.s["AppCurrent"] or not tag or version(tag) <= version(old) or latest(APP_REPO) != tag:
+        if not old or old != self.s["AppCurrent"] or not tag or version(tag) <= version(old) or latest(APP_REPO, self.env_value("GITHUB_PROXY")) != tag:
             raise ValueError("版本已变化，请重新检查 CN-Link 更新")
         text = (ROOT/"compose.yaml").read_text()
         original = "    image: "+APP_IMAGE+old
@@ -316,7 +366,7 @@ class Worker:
         if service == "mihomo":
             old = image.removeprefix("metacubex/mihomo:")
             tag = self.s["Latest"]
-            if version(tag) <= version(old) or latest() != tag:
+            if version(tag) <= version(old) or latest(github_proxy=self.env_value("GITHUB_PROXY")) != tag:
                 raise ValueError("请重新检查 Mihomo 版本")
             self.pull_mihomo(tag)
             self.pin(tag)
@@ -491,11 +541,12 @@ class Worker:
             return "管理入口已准备好，等待确认"
         if self.s.get("WebPlan") != plan:
             raise ValueError("入口或证书已变化，请重新预览")
-        # Only replace the three installer-owned settings. Keep all unrelated
-        # lines, in particular the quoted password, verbatim.
+        # Replace only installer-owned web access settings. Keep unrelated lines
+        # verbatim, and drop WEB_ACCESS_MODE when switching to direct public HTTPS.
         original = self.env.read_text()
+        strip_keys = "WEB_PORT|WEB_PUBLIC_IP|WEB_MAPPING|WEB_ACCESS_MODE" if ip else "WEB_PORT|WEB_PUBLIC_IP|WEB_MAPPING"
         lines = [line for line in original.splitlines()
-                 if not re.match(r"^\s*(export\s+)?(WEB_PORT|WEB_PUBLIC_IP|WEB_MAPPING)\s*=", line)]
+                 if not re.match(rf"^\s*(export\s+)?({strip_keys})\s*=", line)]
         lines.extend([f"WEB_PORT={port}", f"WEB_PUBLIC_IP={ip}"])
         if ip:
             lines.append("WEB_MAPPING=0.0.0.0:${WEB_PORT}:8443")
@@ -516,7 +567,7 @@ class Worker:
                 raise RuntimeError("Unexpected web port mapping")
             if ip:
                 fw_warn = False
-                if "CN_LINK_FIREWALL=0" not in lines:
+                if self.env_value("CN_LINK_FIREWALL") != "0":
                     try:
                         run("bash", "maintenance/access.sh", "open", str(port))
                     except Exception:

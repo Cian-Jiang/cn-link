@@ -12,7 +12,7 @@
 curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/install.sh | sudo bash
 ```
 
-使用 root 登录时去掉 sudo。初次安装时可填写 WireGuard UDP 端口和后台 TCP 端口，直接回车分别使用 51820、8080。密码留空时自动生成。要直接通过公网访问，选择 y 并输入 VPS 公网 IPv4。公网模式需要 OpenSSL 1.1.1 或更高版本。希望以后从网页修改入口或升级时，在“启用后台访问设置和组件更新助手”提示下输入 y。默认不开启宿主机内核升级。随后检查[防火墙和云安全组](#vps-防火墙和云安全组)，再按[管理入口](#管理入口)登录。
+使用 root 登录时去掉 sudo。初次安装时可填写 WireGuard UDP 端口和后台 TCP 端口，直接回车分别使用 51820、8080（安装器会提前检测宿主机端口占用，避免与 1Panel 等已有服务冲突）。密码留空时自动生成。后台访问方式支持三种选择：**1) 仅本机访问（SSH 转发）**、**2) 本机监听供已有反向代理（1Panel / OpenResty / Nginx / Caddy）**、**3) 公网 IPv4 内置自签名 HTTPS**（需要 OpenSSL 1.1.1 或更高版本）。希望以后从网页修改入口或升级时，在“启用后台访问设置和组件更新助手”提示下输入 y。默认不开启宿主机内核升级。随后检查[防火墙和云安全组](#vps-防火墙和云安全组)，再按[管理入口](#管理入口)登录。
 
 **旧版升级**　v1.0.1 和 v1.0.2 的用户要使用“后台访问”，请先[备份](#备份恢复和更新)，再运行上面的一键安装命令，保留原数据卷并安装配套的 Compose、更新助手和证书脚本。只在组件更新中升级网关镜像，旧助手无法切换入口。安装时可继续选择仅本机访问，稍后在网页切换。
 
@@ -50,7 +50,8 @@ test -e .env || cp .env.example .env
 | WG_HOST | 客户端连接的 VPS 公网 IPv4 或域名，不带端口。可留空，在 VPN 页面填写后再下载配置。 |
 | WG_PORT | 默认 51820，宿主机映射到容器 51820/UDP。首次初始化也用作导出端口。之后改映射时同步调整网页的对外端口，重新导出客户端配置。 |
 | WEB_PORT | 管理网页端口，默认 8080/TCP。 |
-| WEB_PUBLIC_IP | 安装器使用的公网 IPv4，留空表示仅本机。安装器和助手会同步管理端口映射和证书。 |
+| WEB_PUBLIC_IP | 安装器使用的公网 IPv4，留空表示仅本机（包括交由已有反向代理的场景）。安装器和助手会同步管理端口映射和证书。 |
+| WEB_ACCESS_MODE | 可选。安装器记录的访问模式提示，支持 `local`（默认）、`proxy`（已有反向代理）或 `public`。留空时按 `WEB_PUBLIC_IP` 自动判定。 |
 | WG_BIND | 可选。默认 0.0.0.0。本机预览时设为 127.0.0.1，避免对外开放 WireGuard。 |
 
 ```sh
@@ -65,8 +66,8 @@ docker compose logs --tail 30 cn-link
 
 | 安装时填写 | 回车默认值 | 公网入站 |
 | --- | --- | --- |
-| WireGuard 端口 `WG_PORT` | `51820/UDP` | 放行实际填写的 UDP 端口，供家庭路由器连接 |
-| 后台端口 `WEB_PORT` | `8080/TCP` | 仅在选择公网 HTTPS 时放行实际填写的 TCP 端口 |
+| WireGuard 端口 `WG_PORT` | `51820/UDP` | 放行实际填写的 UDP 端口，供家庭路由器连接（直连宿主机，不要经过反向代理） |
+| 后台端口 `WEB_PORT` | `8080/TCP` | 仅在选择“公网 IPv4 自签名 HTTPS”时放行实际填写的 TCP 端口；仅本机和反向代理模式均不放行 |
 
 **VPS 本机**　安装器会为运行中的 UFW 或 firewalld 添加所需规则，两者同时运行时优先处理 firewalld。首次安装放行 WireGuard UDP 端口，启用公网后台或修改其端口时放行相应 TCP 端口。不会启用已关闭的防火墙或清空原有规则。要自行管理防火墙，可用 `sudo CN_LINK_FIREWALL=0 bash install.sh --local`。
 
@@ -90,7 +91,44 @@ sudo openssl x509 -in /opt/cn-link/.local/https/203.0.113.10/server.crt -noout -
 
 如果没有启用新版助手，仍可重新运行安装器，选择“修改后台访问方式或端口”。关闭公网或更换端口后，旧的端口映射会取消。为避免误删共用规则，助手和安装器都不会删除旧的防火墙或云安全组规则，请按需清理。
 
-非交互安装可设置 `CN_LINK_NONINTERACTIVE=1 WEB_PUBLIC_IP=203.0.113.10 WEB_PORT=19874`。重新运行时省略这两个变量会沿用原值，显式设置 `WEB_PUBLIC_IP=` 可切回仅本机。
+非交互安装可设置：
+
+- 公网 IPv4 自签名 HTTPS：`CN_LINK_NONINTERACTIVE=1 WEB_PUBLIC_IP=203.0.113.10 WEB_PORT=19874`
+- 已有反向代理（仅监听本机）：`CN_LINK_NONINTERACTIVE=1 WEB_ACCESS_MODE=proxy WEB_PORT=18080`
+- 切回仅本机 SSH 访问：显式设置 `WEB_PUBLIC_IP=` 或 `WEB_ACCESS_MODE=local`；重新运行时省略这些变量会沿用原值。
+
+### 已有反向代理（1Panel / OpenResty / Nginx / Caddy）
+
+如果 VPS 已安装 1Panel（带 OpenResty）或其他反向代理，安装器中选择 **2) 本机监听，交由已有反向代理**，并选一个未被占用的本机端口（如 `18080`）。后台仅监听 `127.0.0.1:<WEB_PORT>`，不会直接暴露明文端口，也不会和 OpenResty 抢占 80/443。
+
+**1Panel + OpenResty 配置步骤**
+
+1. 在 1Panel 的 **网站 → 网站 → 创建网站** 中选择 **反向代理**。
+2. **主域名**填写你的管理域名，**代理地址**填写 `http://127.0.0.1:<WEB_PORT>`（例如 `http://127.0.0.1:18080`）。1Panel 应用商店默认安装的 OpenResty 使用 `host` 网络，可直接访问宿主机 `127.0.0.1`；若手动改过 OpenResty 网络模式，请确认其能访问宿主机。
+3. 为该站点申请并启用 HTTPS 证书（如 Let's Encrypt），建议开启“强制 HTTPS”。
+4. 确认反代配置转发了 `X-Forwarded-Proto`（1Panel 默认模板已包含），使登录会话 Cookie 自动启用 `Secure` 标记；如需上传较大订阅文件，确保 `client_max_body_size` 不小于 `10m`。
+5. （可选）在站点的反向代理/配置文件中添加 `location = /ready { return 404; }`，避免健康检查探针暴露给公网；也可按需叠加 1Panel 的 IP 白名单或 WAF。
+6. **WireGuard 端口与域名提醒**：WireGuard 走独立 UDP 端口（默认 `51820/UDP`），不要用 OpenResty 转发，只需在 1Panel 防火墙与云安全组放行该 UDP 端口。如果域名接入了 Cloudflare 等 CDN 代理，网页管理后台可以走代理，但 WireGuard 客户端连接地址（`WG_HOST`）请使用直连解析（灰云）或直接填写 VPS 公网 IPv4。
+
+**通用 Nginx / OpenResty 参考片段**
+
+```nginx
+client_max_body_size 10m;
+
+location = /ready {
+    return 404;
+}
+
+location / {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+> 反代模式下，CN-Link 看到的直连来源地址为宿主机回环/网桥地址，登录错误限流（每分钟 10 次）会共享同一计数窗口。建议配合 1Panel / 反代的访问控制或 IP 白名单使用。通过“设置 → 组件更新”升级 CN-Link 时，原有本机端口和反向代理配置会自动保留。
 
 ### 仅本机访问
 

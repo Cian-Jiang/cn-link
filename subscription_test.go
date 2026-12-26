@@ -510,3 +510,22 @@ func TestLocalRegionRejudgeEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUserinfo(t *testing.T) {
+	rem, exp := parseUserinfo(" Upload = 100 ; Download = 250 ; Total = 1000 ; Expire = 1799999999 ")
+	if rem != 650 || exp != 1799999999 {
+		t.Fatalf("basic userinfo: got rem=%d exp=%d", rem, exp)
+	}
+	rem, exp = parseUserinfo("upload=-50; download=100; total=500; expire=-1")
+	if rem != 400 || exp != 0 {
+		t.Fatalf("negative values should be ignored: got rem=%d exp=%d", rem, exp)
+	}
+	rem, exp = parseUserinfo("upload=9223372036854775800; download=9223372036854775800; total=1000")
+	if rem != 0 || exp != 0 {
+		t.Fatalf("underflow guard failed: got rem=%d exp=%d", rem, exp)
+	}
+	rem, exp = parseUserinfo("upload=1e2; download=2.5e2; total=1.0e3; expire=1735689600.0")
+	if rem != 650 || exp != 1735689600 {
+		t.Fatalf("float/scientific userinfo: got rem=%d exp=%d", rem, exp)
+	}
+}

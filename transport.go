@@ -153,10 +153,16 @@ func lookupPublicIPv4(ctx context.Context, host string) (netip.Addr, error) {
 		return netip.Addr{}, errNoIP
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
-	if err != nil || len(ips) == 0 || !publicIP(ips[0]) {
+	if err != nil {
 		return netip.Addr{}, errNoIP
 	}
-	return ips[0].Unmap(), nil
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if publicIP(ip) {
+			return ip, nil
+		}
+	}
+	return netip.Addr{}, errNoIP
 }
 
 func quicIP() (string, error) {

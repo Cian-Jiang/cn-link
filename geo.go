@@ -126,7 +126,16 @@ func (s *geoStore) lookup(ip string) Place {
 	return p
 }
 
-var geoHTTP = &http.Client{Timeout: 4 * time.Minute}
+var geoHTTP = &http.Client{
+	Timeout: 4 * time.Minute,
+	Transport: &http.Transport{
+		DialContext:            publicDial,
+		TLSHandshakeTimeout:    10 * time.Second,
+		IdleConnTimeout:        90 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+	},
+	CheckRedirect: downloader.CheckRedirect,
+}
 
 func geoURL(kind, version string) string {
 	return "https://download.db-ip.com/free/dbip-" + kind + "-lite-" + version + ".mmdb.gz"

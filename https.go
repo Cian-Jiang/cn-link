@@ -26,7 +26,7 @@ func publicHTTPS(ip, port string, app http.Handler) error {
 		Addr:              ":8443",
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}},
 		Handler:           publicAdmin(ip, port, app),
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	return srv.ListenAndServeTLS("", "")
 }

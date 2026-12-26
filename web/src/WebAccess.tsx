@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Globe, ArrowUpRight, RefreshCw, Settings2 } from "lucide-react";
 import { request, type WebSettings } from "./api";
 
@@ -30,6 +30,10 @@ export function WebAccess({
   const [renewMode, setRenewMode] = useState(false);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
+  const reloadRef = useRef(reload);
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
   useEffect(() => {
     setPublicMode(!!a.IP);
     setIP(a.IP || (/^[\d.]+$/.test(host) ? host : ""));
@@ -52,6 +56,16 @@ export function WebAccess({
     : a.Plan && !a.Plan.Renew && a.Plan.IP === target && a.Plan.Port === Number(port)
       ? a.Plan
       : null;
+  const preparing = phase === "preview" && !plan && (!a.Failed || a.Busy || sending);
+  const needPoll =
+    a.Busy || a.Changing || phase === "apply" || (phase === "preview" && !plan && !a.Failed);
+  useEffect(() => {
+    if (!needPoll) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void reloadRef.current();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [needPoll]);
   const waiting = phase === "apply" && (!a.Failed || a.Busy);
   const locked = !a.Available || a.Busy || sending;
   const daysLeft = a.CertExpires
@@ -60,7 +74,6 @@ export function WebAccess({
   async function submit(apply: boolean, renew = false) {
     setError("");
     setSending(true);
-    setRenewMode(renew);
     try {
       await request(apply ? "web-apply" : "web-prepare", {
         ID: renew ? "renew" : "",
@@ -69,9 +82,11 @@ export function WebAccess({
           Port: renew ? a.Port : Number(port),
         },
       });
+      setRenewMode(renew);
       setPhase(apply ? "apply" : "preview");
       await reload();
     } catch (e) {
+      if (!apply) setRenewMode(false);
       setError(e instanceof Error ? e.message : "无法保存设置");
     } finally {
       setSending(false);
@@ -157,7 +172,8 @@ export function WebAccess({
           <span>
             允许公网访问
             <p>
-              开启后仅接受 HTTPS。关闭后只能从 VPS 本机或通过 SSH 转发访问。
+              开启后仅接受公网 IPv4 自签名 HTTPS。关闭后仅监听本机（适用于 SSH
+              转发或 1Panel / OpenResty / Nginx / Caddy 等反向代理）。
             </p>
           </span>
         </label>
@@ -192,6 +208,7 @@ export function WebAccess({
             {error}
           </p>
         )}
+        {preparing && <p role="status">正在向宿主机助手请求预览…</p>}
         {phase !== "edit" && plan && (
           <div className="web-plan">
             <b>
@@ -274,7 +291,7 @@ export function WebAccess({
               type="submit"
             >
               <Settings2 />
-              {phase === "preview" && a.Busy ? "正在准备…" : "预览新入口"}
+              {preparing && !renewMode ? "正在准备…" : "预览新入口"}
             </button>
           )
         )}

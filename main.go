@@ -461,7 +461,7 @@ func main() {
 		log.Fatal(err)
 	}
 	go g.run()
-	srv := http.Server{Addr: ":8080", Handler: handler(g), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	srv := http.Server{Addr: ":8080", Handler: handler(g), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second}
 	if host := os.Getenv("WEB_PUBLIC_IP"); host != "" {
 		srv.Addr = "127.0.0.1:8080"
 		go func() { log.Fatal(srv.ListenAndServe()) }()

@@ -1,0 +1,41 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Typecheck and build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Go tests and vet
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Validate shell and Python scripts
+        run: |
+          bash -n install.sh maintenance/access.sh
+          sh -n geo-download.sh
+          python3 -m py_compile maintenance/updater.py

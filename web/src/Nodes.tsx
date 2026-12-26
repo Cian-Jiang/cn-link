@@ -68,10 +68,13 @@ export function Nodes({
     f.Nodes.map((n) => ({ ...n, source: f.Name, feed: f.ID })),
   );
   const byId = new Map(nodes.map((n) => [n.ID, n]));
-  const bySpeed = [...s.Order].sort((a, b) =>
+  const orderNodes = s.Order.filter((id) => byId.has(id));
+  const bySpeed = [...orderNodes].sort((a, b) =>
     byDelay(byId.get(a)!, byId.get(b)!),
   );
-  const canSort = bySpeed.some((id, i) => id !== s.Order[i]);
+  const canSort =
+    orderNodes.length === s.Order.length &&
+    bySpeed.some((id, i) => id !== s.Order[i]);
   const visible = expanded ? s.Order : s.Order.slice(0, 4);
   const order = (Order: string[]) => run("order", { Order }, "候选顺序已更新");
   const shift = (i: number, j: number) => order(arrayMove(s.Order, i, j));

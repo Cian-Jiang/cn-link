@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -125,20 +126,52 @@ func readFeed(f Feed, content []byte) (Feed, int, int, error) {
 	f.Error = ""
 	f.Attempt = now()
 	f.Updated = f.Attempt
+	f.Remaining, f.Expires = parseUserinfo(headers.Get("Subscription-Userinfo"))
+	return f, skipped, renamed, nil
+}
+
+func parseUserinfoNumber(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, n >= 0
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(f), true
+}
+
+func parseUserinfo(header string) (remaining, expires int64) {
 	usage := map[string]int64{}
-	for _, part := range strings.Split(headers.Get("Subscription-Userinfo"), ";") {
-		k, v, _ := strings.Cut(strings.TrimSpace(part), "=")
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err == nil {
-			usage[k] = n
+	for _, part := range strings.Split(header, ";") {
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		if n, valid := parseUserinfoNumber(v); valid {
+			usage[strings.ToLower(strings.TrimSpace(k))] = n
 		}
 	}
-	f.Remaining = -1
-	f.Expires = usage["expire"]
+	remaining = -1
+	expires = usage["expire"]
 	if total, ok := usage["total"]; ok && total > 0 {
-		f.Remaining = max(0, total-usage["upload"]-usage["download"])
+		used := usage["upload"]
+		if used >= total {
+			remaining = 0
+		} else {
+			rem := total - used
+			if dl := usage["download"]; dl >= rem {
+				remaining = 0
+			} else {
+				remaining = rem - dl
+			}
+		}
 	}
-	return f, skipped, renamed, nil
+	return remaining, expires
 }
 
 // Only read proxy data. Never execute a remote config, its scripts or file paths.

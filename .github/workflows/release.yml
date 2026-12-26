@@ -1,23 +1,61 @@
 name: Publish CN-Link
 on:
   push:
-    branches: [production]
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: production-release
   cancel-in-progress: false
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Typecheck and build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Go tests and vet
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Validate shell and Python scripts
+        run: |
+          bash -n install.sh maintenance/access.sh
+          sh -n geo-download.sh
+          python3 -m py_compile maintenance/updater.py
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     env:
       IMAGE: ghcr.io/cian-jiang/cn-link
-      VERSION: v1.0.${{ github.run_number }}
+      VERSION: ${{ github.ref_name }}
     steps:
+      - name: Validate release tag format
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag: $VERSION" >&2; exit 1; }
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -52,6 +90,7 @@ jobs:
           mkdir release
           sed "s|^    build: \\.$|    image: $IMAGE:$VERSION|" compose.yaml > release/compose.yaml
           sed "s/^VERSION=latest$/VERSION=$VERSION/" install.sh > release/install.sh
+          grep -Fx "VERSION=$VERSION" release/install.sh
           cp maintenance/updater.py maintenance/access.sh release/
           ADMIN_PASSWORD=check-only docker compose -f release/compose.yaml config --images | grep -Fx "$IMAGE:$VERSION"
           git archive --prefix=cn-link/ HEAD | tar xf - -C "$RUNNER_TEMP"
@@ -71,7 +110,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$VERSION" release/* --target "$GITHUB_SHA" --title "CN-Link $VERSION" --latest --notes "$(cat <<NOTES
+          gh release create "$VERSION" release/* --verify-tag --title "CN-Link $VERSION" --latest --notes "$(cat <<NOTES
           **Linux 一键安装**
           \`\`\`bash
           curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION/install.sh | sudo bash
@@ -79,11 +118,12 @@ jobs:
 
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
 
-          **节点和出口策略**　支持节点别名和提供方筛选，独立安排连通性、TCP、UDP、QUIC 检测和自动回切。新增业务 DNS 管理、出口结果有效期和切换清理选项。
+          **主要更新**
+          - **支持已有反向代理（1Panel / OpenResty / Nginx / Caddy）**：安装脚本改为三选一后台入口（仅本机 SSH 转发 / 本机监听交由已有反向代理 / 公网 IPv4 自签名 HTTPS），并新增宿主机端口占用预检与反代配置指引。
+          - **维护与更新助手增强**：支持 \`GITHUB_PROXY\` 检查更新回退、稳健解析并持久化 \`CN_LINK_FIREWALL\`、网页“后台访问”预览与续签加快轮询反馈。
+          - **稳定性与安全打磨**：\`ReadTimeout\` 放宽至 60 秒以支持慢速网络上传大订阅文件；为 \`cn-link\` 容器增加 Docker 日志轮转；统一 DB-IP 下载的 IPv4 公网拨号与重定向校验；加固订阅流量头解析、DNS 公网 IPv4 选择及前端候选列表排序防崩溃。
 
-          中国大陆出口限制默认关闭。启用后，过期时先限制相应流量，再按设置补测当前节点。UDP 可配置重试和备用切换。公网 ping 固定阻断。详见[使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/user-guide.md)。
-
-          **旧版接入**　v1.0.1 和 v1.0.2 用户请先备份，再执行上面的命令一次并启用助手。单独更新镜像不会更新 Compose 和助手。详见[部署说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)。
+          详见[部署与反代配置说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)与[使用教程](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/user-guide.md)。
 
           CN-Link 原创代码使用 MIT。链接 Mihomo 的网关程序按 GPLv3 分发，对应源码及 Go 依赖见 cn-link-source.tar.gz。
           NOTES

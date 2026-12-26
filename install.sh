@@ -31,6 +31,29 @@ ask() {
   fi
   [[ $reply == y || $reply == Y ]]
 }
+port_in_use() {
+  local proto=$1 port=$2 bind=${3:-0.0.0.0} flag=t
+  [[ $proto == udp ]] && flag=u
+  command -v ss >/dev/null 2>&1 || return 1
+  ss -H -l"${flag}"n 2>/dev/null | awk -v p=":$port" -v b="$bind" '
+    {
+      addr = ($1 == "tcp" || $1 == "udp") ? $5 : $4
+      if (length(addr) <= length(p) || substr(addr, length(addr) - length(p) + 1) != p) next
+      host = substr(addr, 1, length(addr) - length(p))
+      sub(/^\[/, "", host)
+      sub(/\]$/, "", host)
+      sub(/%.*$/, "", host)
+      host = tolower(host)
+      sub(/^::ffff:/, "", host)
+      if (b == "0.0.0.0") {
+        if (host == "*" || host == "::" || host ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) found = 1
+      } else if (host == b || host == "0.0.0.0" || host == "*" || host == "::") {
+        found = 1
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
 start_docker() {
   if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
     systemctl enable --now docker
@@ -87,6 +110,7 @@ if [[ -z ${CN_LINK_FIREWALL+x} ]]; then
   saved_fw=$(read_env_val CN_LINK_FIREWALL)
   fw_env=${saved_fw:-1}
 fi
+fw_env=${fw_env:-1}
 github_proxy=${GITHUB_PROXY-$(read_env_val GITHUB_PROXY)}
 github_proxy=${github_proxy%/}
 docker_mirror=${DOCKER_MIRROR-$(read_env_val DOCKER_MIRROR)}
@@ -120,6 +144,7 @@ source "$tmp/access.sh"
 first_install=false
 old_ip=''
 old_web=8080
+old_mode=local
 if [[ ! -e .env ]]; then
   first_install=true
   host=${WG_HOST:-}
@@ -128,40 +153,139 @@ if [[ ! -e .env ]]; then
   if $interactive; then
     read -r -p "VPS 公网 IPv4 或域名（可留空，之后在网页填写）[$host] " input </dev/tty
     host=${input:-$host}
-    read -r -p "WireGuard UDP 端口（回车用默认值）[$wg] " input </dev/tty
-    wg=${input:-$wg}
+    while true; do
+      read -r -p "WireGuard UDP 端口（回车用默认值）[$wg] " input </dev/tty
+      cand=${input:-$wg}
+      if ! [[ $cand =~ ^[1-9][0-9]{0,4}$ ]] || ((cand > 65535)); then
+        echo "UDP 端口范围为 1–65535。" >&2
+        continue
+      fi
+      wg=$cand
+      if port_in_use udp "$wg" 0.0.0.0; then
+        echo "检测到宿主机端口 $wg/UDP 已被占用。" >&2
+        ask "仍要使用 $wg/UDP 吗？" || continue
+      fi
+      break
+    done
   fi
   [[ $host =~ ^[a-zA-Z0-9.-]*$ ]] || die "请填写 IPv4 或域名，不带端口。"
   [[ $wg =~ ^[1-9][0-9]{0,4}$ ]] && ((wg <= 65535)) || die "UDP 端口范围为 1–65535。"
 else
   echo "保留已有网关配置和数据卷，重建会短暂中断 VPN。"
-  host=$(sed -n 's/^WG_HOST=//p' .env)
-  old_ip=$(sed -n 's/^WEB_PUBLIC_IP=//p' .env)
-  old_web=$(sed -n 's/^WEB_PORT=//p' .env)
+  host=$(read_env_val WG_HOST)
+  old_ip=$(read_env_val WEB_PUBLIC_IP)
+  old_web=$(read_env_val WEB_PORT)
   old_web=${old_web:-8080}
+  saved_mode=$(read_env_val WEB_ACCESS_MODE)
+  if [[ -n $old_ip ]]; then
+    old_mode=public
+  elif [[ $saved_mode == proxy ]]; then
+    old_mode=proxy
+  fi
 fi
 
 web=${WEB_PORT:-$old_web}
-public_ip=${WEB_PUBLIC_IP-$old_ip}
+if [[ -n ${WEB_ACCESS_MODE:-} ]]; then
+  case "$WEB_ACCESS_MODE" in
+    local)
+      [[ -z ${WEB_PUBLIC_IP:-} ]] || die "WEB_ACCESS_MODE=local 不能与非空的 WEB_PUBLIC_IP 同时设置。"
+      web_mode=local
+      public_ip=''
+      ;;
+    proxy)
+      [[ -z ${WEB_PUBLIC_IP:-} ]] || die "WEB_ACCESS_MODE=proxy 不能与 WEB_PUBLIC_IP 同时设置。"
+      web_mode=proxy
+      public_ip=''
+      ;;
+    public)
+      web_mode=public
+      public_ip=${WEB_PUBLIC_IP-$old_ip}
+      ;;
+    *)
+      die "WEB_ACCESS_MODE 仅支持 local、proxy 或 public。"
+      ;;
+  esac
+else
+  public_ip=${WEB_PUBLIC_IP-$old_ip}
+  if [[ -n $public_ip ]]; then
+    web_mode=public
+  elif [[ -n ${WEB_PUBLIC_IP+x} ]]; then
+    web_mode=local
+  else
+    web_mode=$old_mode
+  fi
+fi
 configure=$first_install
 if ! $first_install; then
-  if [[ -n ${WEB_PUBLIC_IP+x} || -n ${WEB_PORT+x} ]] || ask "修改后台访问方式或端口？"; then
+  if [[ -n ${WEB_PUBLIC_IP+x} || -n ${WEB_PORT+x} || -n ${WEB_ACCESS_MODE:-} ]] || ask "修改后台访问方式或端口？"; then
     configure=true
   fi
 fi
 if $configure && $interactive; then
-  if ask "允许通过公网 IPv4 访问 HTTPS 后台？使用本机生成的证书，首次需核对指纹。默认仅本机。"; then
+  if command -v 1pctl >/dev/null 2>&1 || command -v openresty >/dev/null 2>&1 || command -v nginx >/dev/null 2>&1 || command -v caddy >/dev/null 2>&1; then
+    echo "提示：检测到本机已安装 1Panel 或常见反向代理服务，推荐选择 2 并在面板或反代中绑定域名和 HTTPS 证书。"
+  fi
+  default_choice=1
+  [[ $web_mode == proxy ]] && default_choice=2
+  [[ $web_mode == public ]] && default_choice=3
+  cat <<'MENU'
+选择后台管理网页的访问方式：
+  1) 仅本机访问（默认，通过 SSH 端口转发访问）
+  2) 本机监听，交由已有反向代理（1Panel / OpenResty / Nginx / Caddy）
+  3) 公网 IPv4 + 内置自签名 HTTPS（无域名或无反代时使用）
+MENU
+  while true; do
+    read -r -p "请输入选项 [1/2/3，回车用 $default_choice] " input </dev/tty
+    choice=${input:-$default_choice}
+    case "$choice" in
+      1) web_mode=local; public_ip=''; break ;;
+      2) web_mode=proxy; public_ip=''; break ;;
+      3) web_mode=public; break ;;
+      *) echo "请输入 1、2 或 3。" >&2 ;;
+    esac
+  done
+  if [[ $web_mode == public ]]; then
     if [[ -z $public_ip ]] && valid_public_ip "$host"; then public_ip=$host; fi
     read -r -p "后台公网 IPv4 [$public_ip] " input </dev/tty
     public_ip=${input:-$public_ip}
     [[ -n $public_ip ]] || die "公网访问需要填写 VPS 的 IPv4 地址。"
-  else
-    public_ip=''
   fi
-  read -r -p "后台 TCP 端口 [$web] " input </dev/tty
-  web=${input:-$web}
+  case "$web_mode" in
+    proxy) web_prompt="供反向代理转发的本机 TCP 端口（仅监听 127.0.0.1）" ;;
+    public) web_prompt="后台公网 HTTPS TCP 端口" ;;
+    *) web_prompt="后台本机 TCP 端口" ;;
+  esac
+  while true; do
+    read -r -p "$web_prompt [$web] " input </dev/tty
+    cand=${input:-$web}
+    if ! [[ $cand =~ ^[1-9][0-9]{0,4}$ ]] || ((cand > 65535)); then
+      echo "后台端口范围为 1–65535。" >&2
+      continue
+    fi
+    web=$cand
+    web_bind=127.0.0.1
+    [[ $web_mode == public ]] && web_bind=0.0.0.0
+    if ($first_install || [[ $web != "$old_web" ]]) && port_in_use tcp "$web" "$web_bind"; then
+      echo "检测到宿主机端口 $web/TCP 已被占用（1Panel 或其他服务可能正在使用它）。" >&2
+      ask "仍要使用 $web/TCP 吗？" || continue
+    fi
+    break
+  done
 fi
 [[ $web =~ ^[1-9][0-9]{0,4}$ ]] && ((web <= 65535)) || die "后台端口范围为 1–65535。"
+if [[ $web_mode == public && -z $public_ip ]]; then
+  die "公网访问模式需要填写 VPS 的公网 IPv4 地址（WEB_PUBLIC_IP）。"
+fi
+if ! $interactive; then
+  if $first_install && port_in_use udp "$wg" 0.0.0.0; then
+    echo "警告：检测到宿主机端口 $wg/UDP 可能已被占用。" >&2
+  fi
+  web_bind=127.0.0.1
+  [[ $web_mode == public ]] && web_bind=0.0.0.0
+  if ($first_install || [[ $web != "$old_web" ]]) && port_in_use tcp "$web" "$web_bind"; then
+    echo "警告：检测到宿主机端口 $web/TCP 可能已被占用。" >&2
+  fi
+fi
 if [[ -n $public_ip ]]; then
   grep -q 'WEB_PUBLIC_IP:' "$tmp/compose.yaml" || die "当前发布版还不支持公网 HTTPS，请使用新版安装包或在源码目录运行 bash install.sh --local。"
   valid_public_ip "$public_ip" || die "后台地址请填写公网 IPv4，不带协议和端口。"
@@ -183,19 +307,22 @@ if $first_install; then
   # Compose double-quoted values expand dollar signs unless doubled.
   escaped=$(printf %s "$password" | sed 's/\\/\\\\/g;s/"/\\"/g;s/\$/$$/g')
   printf 'WG_HOST=%s\nWG_PORT=%s\nADMIN_PASSWORD="%s"\n' "$host" "$wg" "$escaped" > "$tmp/env"
-  if [[ $fw_env == 0 ]]; then echo CN_LINK_FIREWALL=0 >> "$tmp/env"; fi
 else
   sed -e '/^WEB_MAPPING=/d' -e '/^WEB_PORT=/d' -e '/^WEB_PUBLIC_IP=/d' \
+      -e '/^WEB_ACCESS_MODE=/d' -e '/^CN_LINK_FIREWALL=/d' \
       -e '/^GITHUB_PROXY=/d' -e '/^DOCKER_MIRROR=/d' -e '/^GHCR_MIRROR=/d' .env > "$tmp/env"
 fi
+if [[ $fw_env == 0 ]]; then echo CN_LINK_FIREWALL=0 >> "$tmp/env"; fi
 if [[ -n $github_proxy ]]; then printf 'GITHUB_PROXY=%s\n' "$github_proxy" >> "$tmp/env"; fi
 if [[ -n $docker_mirror ]]; then printf 'DOCKER_MIRROR=%s\n' "$docker_mirror" >> "$tmp/env"; fi
 if [[ -n $ghcr_mirror ]]; then printf 'GHCR_MIRROR=%s\n' "$ghcr_mirror" >> "$tmp/env"; fi
 printf 'WEB_PORT=%s\nWEB_PUBLIC_IP=%s\n' "$web" "$public_ip" >> "$tmp/env"
-if [[ -n $public_ip ]]; then
+if [[ $web_mode == proxy ]]; then
+  echo 'WEB_ACCESS_MODE=proxy' >> "$tmp/env"
+elif [[ -n $public_ip ]]; then
   echo 'WEB_MAPPING=0.0.0.0:${WEB_PORT}:8443' >> "$tmp/env"
 fi
-unset WEB_MAPPING ADMIN_PASSWORD WG_HOST WG_PORT WG_BIND WEB_PORT WEB_PUBLIC_IP MIHOMO_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
+unset WEB_MAPPING WEB_ACCESS_MODE ADMIN_PASSWORD WG_HOST WG_PORT WG_BIND WEB_PORT WEB_PUBLIC_IP MIHOMO_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
 env_file="$tmp/env"
 dc() { docker compose --project-directory "$dir" --env-file "$env_file" -p cn-link -f "$1" "${@:2}"; }
 dc "$tmp/compose.yaml" config -q
@@ -308,13 +435,26 @@ SERVICE
   fi
 fi
 port=$(dc compose.yaml port --protocol udp cn-link 51820)
-echo "CN-Link $VERSION 已就绪。云安全组请放行 ${port##*:}/UDP。"
-if [[ -n $public_ip ]]; then
+if [[ $web_mode == proxy ]]; then
+  echo "CN-Link $VERSION 已就绪。云安全组请放行 ${port##*:}/UDP（WireGuard 流量直连此端口，不要经过反向代理）。"
+  echo "后台仅监听本机 http://127.0.0.1:$web，请在 1Panel / OpenResty / Nginx / Caddy 中配置 HTTPS 反向代理："
+  echo "  - 代理目标：http://127.0.0.1:$web（若反代运行在容器内，需使用 host 网络或可访问宿主机的网络）"
+  echo "  - 请求头：确保转发 X-Forwarded-Proto（如 \$scheme），以便登录 Cookie 启用 Secure 标记"
+  echo "  - 建议项：允许请求体至少 10M（支持导入最大 8 MiB 订阅文件），可选将 /ready 返回 404"
+  echo "  - 域名提示：若使用 CDN（如 Cloudflare），WireGuard 连接地址（WG_HOST）请勿开启代理，需使用直连解析或公网 IPv4"
+  echo "也可随时通过 SSH 隧道维护：ssh -N -L 18080:127.0.0.1:$web user@你的VPS地址"
+elif [[ -n $public_ip ]]; then
+  echo "CN-Link $VERSION 已就绪。云安全组请放行 ${port##*:}/UDP。"
   echo "云安全组另放行 $web/TCP。浏览器打开 https://$public_ip:$web"
   echo "使用本机生成的证书。首次登录前，请核对以下 SHA-256 指纹。"
   openssl x509 -in "$tls_dir/server.crt" -noout -fingerprint -sha256 -enddate
 else
+  echo "CN-Link $VERSION 已就绪。云安全组请放行 ${port##*:}/UDP。"
   echo "后台仅监听本机。请在自己的电脑执行 ssh -N -L 18080:127.0.0.1:$web user@你的VPS地址"
   echo "浏览器打开 http://127.0.0.1:18080"
 fi
-echo "初始密码保存在 $dir/.env。先导入订阅并加入候选，再创建 VPN 客户端。"
+if $first_install; then
+  echo "初始密码保存在 $dir/.env。先导入订阅并加入候选，再创建 VPN 客户端。"
+else
+  echo "已有管理员密码、订阅和客户端配置均已保留。"
+fi

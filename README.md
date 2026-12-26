@@ -56,15 +56,15 @@ curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/instal
 | --- | --- |
 | 公网地址 | 填 VPS 公网 IPv4 或域名，例如 `vpn.example.com`。不带协议和端口。留空时，在下载客户端配置前到网页补填。 |
 | WireGuard 端口 | 输入自选 UDP 端口，直接回车用 `51820`。 |
-| 后台允许公网访问 | 回车默认仅本机。选 **y** 后填写 VPS 公网 IPv4，使用 HTTPS，无需域名或 SSH 转发。VPS 需安装 OpenSSL。 |
+| 后台访问方式 | 可选 **1) 仅本机**（默认，用 SSH 转发）、**2) 本机监听供已有反向代理**（如 1Panel / OpenResty / Nginx / Caddy 绑定域名和证书）或 **3) 公网 IPv4 自签名 HTTPS**（无域名时使用，需 OpenSSL）。 |
 | 管理端口 | 输入自选 TCP 端口，回车使用 `8080`。 |
 | 管理员密码 | 输入 10–72 字节的密码，或回车自动生成。请保存首次显示的密码。 |
 | 宿主机助手 | 支持 systemd 和 Python 3.9+ 的主机会询问是否启用。选 **y** 后可在网页修改后台入口和管理组件。 |
 
 ## VPS 防火墙
 
-- **仅本机访问**　只需放行 WireGuard 的 UDP 端口，默认 `51820/UDP`。
-- **公网 HTTPS**　另外放行你选定的后台 TCP 端口。例如填写 `19874`，就放行 `19874/TCP`。证书在 VPS 本机生成，无需其他验证端口。
+- **仅本机访问 / 已有反向代理**　只需放行 WireGuard 的 UDP 端口（默认 `51820/UDP`）；反代自身的 80/443 端口由 1Panel 或反向代理管理，无需直接对外放行后台端口。
+- **公网 IPv4 自签名 HTTPS**　另外放行你选定的后台 TCP 端口。例如填写 `19874`，就放行 `19874/TCP`。证书在 VPS 本机生成，无需其他验证端口。
 
 安装器会为运行中的 UFW 或 firewalld 添加相应规则。云安全组需在服务商控制台放行相同的端口。管理入口建议只允许你常用的公网 IP 访问。详见[端口和防火墙设置](docs/deployment.md#vps-防火墙和云安全组)。
 
@@ -72,7 +72,9 @@ curl -fsSL https://github.com/Cian-Jiang/cn-link/releases/latest/download/instal
 
 ### 1. 打开管理后台
 
-**公网 HTTPS**　直接访问安装器输出的地址，例如 `https://203.0.113.10:19874`，请替换为你的 VPS 地址。首次访问时，先将浏览器证书的 SHA-256 指纹与安装终端的输出逐字核对，确认一致后再信任并登录。请勿在指纹不符时输入密码。[查看证书核对和模式切换步骤](docs/deployment.md#管理入口)。
+**已有反向代理（1Panel / OpenResty / Nginx / Caddy）**　在面板或反代中绑定域名并开启 HTTPS，将流量转发到 `http://127.0.0.1:<后台端口>`，即可通过自己的域名登录。WireGuard 流量仍直连宿主机 UDP 端口，不要经过反向代理。详见[反向代理配置](docs/deployment.md#已有反向代理1panel--openresty--nginx--caddy)。
+
+**公网 IPv4 自签名 HTTPS**　直接访问安装器输出的地址，例如 `https://203.0.113.10:19874`，请替换为你的 VPS 地址。首次访问时，先将浏览器证书的 SHA-256 指纹与安装终端的输出逐字核对，确认一致后再信任并登录。请勿在指纹不符时输入密码。[查看证书核对和模式切换步骤](docs/deployment.md#管理入口)。
 
 **仅本机访问**　在自己电脑上另开一个终端，执行安装器最后显示的 SSH 命令。假设使用默认端口，将下面的用户名和域名换成自己的。
 
@@ -158,6 +160,6 @@ go build .
 
 ## 发布和许可证
 
-推送到 `production` 后，[GitHub Actions](https://github.com/Cian-Jiang/cn-link/actions/workflows/release.yml) 构建四个平台并发布版本标签 `v1.0.<工作流运行序号>` 和 `latest`。每个 GitHub Release 附有固定版本的安装脚本、Compose 配置、更新助手、分架构镜像和对应源码。`main` 上的普通推送不会发布。
+推送 `vX.Y.Z` 版本标签（如 `v1.1.0`）后，[GitHub Actions](https://github.com/Cian-Jiang/cn-link/actions/workflows/release.yml) 会先运行全部自动化测试，再构建四个平台并发布对应版本和 `latest` 镜像。每个 GitHub Release 附有固定版本的安装脚本、Compose 配置、更新助手、分架构镜像和对应源码。`main` 上的普通推送会运行 CI 校验，不会发布。
 
 CN-Link 原创代码使用 [MIT 许可证](LICENSE)。网关程序直接链接 [Mihomo v1.19.36](https://github.com/MetaCubeX/mihomo/tree/v1.19.36) 的订阅解析模块，组合程序按 [GPLv3](docs/licenses/Mihomo-GPL-3.0.txt) 分发。各第三方组件保留各自许可，见[网页依赖声明](docs/licenses/web.txt)和发行版源码包内的 vendor 目录。
