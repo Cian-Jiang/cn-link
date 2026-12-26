@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 VERSION=latest
+main() {
 repo=https://github.com/Cian-Jiang/cn-link/releases
 source_dir=''
 if [[ ${1:-} == --local ]]; then
@@ -324,7 +325,7 @@ elif [[ -n $public_ip ]]; then
 fi
 unset WEB_MAPPING WEB_ACCESS_MODE ADMIN_PASSWORD WG_HOST WG_PORT WG_BIND WEB_PORT WEB_PUBLIC_IP MIHOMO_VERSION COMPOSE_FILE COMPOSE_PROJECT_NAME
 env_file="$tmp/env"
-dc() { docker compose --project-directory "$dir" --env-file "$env_file" -p cn-link -f "$1" "${@:2}"; }
+dc() { docker compose --project-directory "$dir" --env-file "$env_file" -p cn-link -f "$1" "${@:2}" </dev/null; }
 dc "$tmp/compose.yaml" config -q
 mihomo_img=$(dc "$tmp/compose.yaml" config --images | grep -m1 '^metacubex/mihomo:' || true)
 mihomo_img=${mihomo_img:-metacubex/mihomo:v1.19.36}
@@ -458,3 +459,5 @@ if $first_install; then
 else
   echo "已有管理员密码、订阅和客户端配置均已保留。"
 fi
+}
+main "$@"
