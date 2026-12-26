@@ -1,5 +1,5 @@
 import { Details, attribution, checks, items } from "./Policy";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   Activity,
   BookmarkPlus,
@@ -17,7 +17,6 @@ import {
   X,
 } from "lucide-react";
 import {
-  request,
   stamp,
   healthKind,
   currentDelay,
@@ -138,11 +137,32 @@ type Props = {
   s: State;
   nodes: ListedNode[];
   run: Run;
-  reload: () => Promise<void>;
+  chosen: string[];
+  setChosen: (next: string[]) => void;
+  progress: { total: number; done: number } | null;
+  stopping: boolean;
+  stopMeasure: () => void;
+  message: string;
+  setMessage: (msg: string) => void;
+  measure: (
+    ids: string[],
+    plannedFor?: (id: string) => string[],
+  ) => Promise<void>;
 };
 
-export function NodeList({ s, nodes, run, reload }: Props) {
-  const [chosen, setChosen] = useState(["delay"]);
+export function NodeList({
+  s,
+  nodes,
+  run,
+  chosen,
+  setChosen,
+  progress,
+  stopping,
+  stopMeasure,
+  message,
+  setMessage,
+  measure,
+}: Props) {
   const [scope, setScope] = useState("all");
   const [renaming, setRenaming] = useState("");
   const [filters, setFilters] = useState(defaults);
@@ -155,19 +175,6 @@ export function NodeList({ s, nodes, run, reload }: Props) {
   const nameInput = useRef<HTMLInputElement>(null);
   const [sort, setSort] = useState("");
   const [selected, setSelected] = useState(new Set<string>());
-  const [progress, setProgress] = useState<{
-    total: number;
-    done: number;
-  } | null>(null);
-  const [message, setMessage] = useState("");
-  const stop = useRef(false);
-  const [stopping, setStopping] = useState(false);
-  useEffect(
-    () => () => {
-      stop.current = true;
-    },
-    [],
-  );
   const candidates = new Map(s.Order.map((id, i) => [id, i + 1]));
   const include = keywordGroups(filters.query);
   const exclude = keywordGroups(filters.exclude).flat();
@@ -253,95 +260,8 @@ export function NodeList({ s, nodes, run, reload }: Props) {
     .map((n) => n.ID)
     .filter(eligible);
   const candidateTargets = s.Order.filter(eligible);
-
-  async function measure(ids: string[]) {
-    if (!ids.length || progress) return;
-    stop.current = false;
-    setStopping(false);
-    setMessage("");
-    const missed = new Map<string, number>();
-    const paused = new Set<string>();
-    const total = ids.reduce((sum, id) => sum + jobs.get(id)!.length, 0);
-    let done = 0,
-      skipped = 0,
-      errors = 0;
-    let detail = "";
-    setProgress({ done, total });
-    try {
-      // Keep the original targets when fresh results change the visible rows.
-      for (let i = 0; i < ids.length && !stop.current; i++) {
-        const planned = jobs.get(ids[i])!;
-        const batchItems = planned.filter((item) => !paused.has(item));
-        skipped += planned.length - batchItems.length;
-        if (!batchItems.length) continue;
-        const batch = [ids[i]];
-        if (batchItems.length === 1 && batchItems[0] === "delay") {
-          while (batch.length < 8 && i + 1 < ids.length) {
-            const next = jobs.get(ids[i + 1])!;
-            if (next.length !== 1 || next[0] !== "delay") break;
-            batch.push(ids[++i]);
-          }
-        }
-        const result = await request("test", {
-          Order: batch,
-          Items: batchItems,
-        });
-        if (result.Value || result.FailedItems?.length) {
-          errors++;
-          detail = result.Value;
-        }
-        for (const item of batchItems) {
-          if (item === "delay") continue;
-          const count = result.FailedItems?.includes(item)
-            ? (missed.get(item) || 0) + 1
-            : 0;
-          missed.set(item, count);
-          if (count === 3) paused.add(item);
-        }
-        done += batch.length * batchItems.length;
-        setProgress({ done: done + skipped, total });
-        if (paused.size)
-          setMessage(
-            [...paused].join("、").toUpperCase() + " 连续三次失败，本轮已暂停",
-          );
-      }
-      setMessage(
-        [
-          (done + skipped < total ? "已停止，" : "") +
-            "已检测 " +
-            done +
-            " / " +
-            total +
-            " 项",
-          errors === 1 && detail
-            ? detail
-            : errors
-              ? errors + " 个节点有未确认的项目，详情见节点列表"
-              : "",
-          skipped
-            ? [...paused].join("、").toUpperCase() +
-              " 连续失败，跳过 " +
-              skipped +
-              " 项"
-            : "",
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      );
-    } catch (e) {
-      setMessage(
-        "已检测 " +
-          done +
-          " / " +
-          total +
-          " 项，" +
-          (e instanceof Error ? e.message : "检测中断"),
-      );
-    } finally {
-      await reload();
-      setProgress(null);
-    }
-  }
+  const runScopedMeasure = (ids: string[]) =>
+    void measure(ids, (id) => jobs.get(id) ?? []);
   const filtered = Boolean(
     include.length ||
     exclude.length ||
@@ -430,10 +350,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
         {progress ? (
           <button
             type="button"
-            onClick={() => {
-              stop.current = true;
-              setStopping(true);
-            }}
+            onClick={stopMeasure}
             disabled={stopping}
             title="当前一批完成后停止"
           >
@@ -444,7 +361,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
         ) : (
           <button
             disabled={!targets.length || !chosen.length}
-            onClick={() => measure(targets)}
+            onClick={() => runScopedMeasure(targets)}
           >
             <Activity />
             {selected.size ? "检测已选" : "检测当前列表"} ({targets.length})
@@ -496,7 +413,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
           </select>
           <button
             disabled={!!progress || !candidateTargets.length}
-            onClick={() => measure(candidateTargets)}
+            onClick={() => runScopedMeasure(candidateTargets)}
           >
             检测全部候选 ({candidateTargets.length})
           </button>
@@ -896,7 +813,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
                         .join("、")
                     : "没有符合范围的检测项目"
                 }
-                onClick={() => measure([n.ID])}
+                onClick={() => runScopedMeasure([n.ID])}
               >
                 检测
               </button>

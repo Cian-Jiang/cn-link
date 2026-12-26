@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NodeList, Delay, byDelay, type Run } from "./NodeList";
 import { DndContext, closestCenter } from "@dnd-kit/core";
 import {
@@ -9,20 +9,22 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
+  Activity,
   ChevronDown,
   ChevronUp,
   GripVertical,
   Plus,
   Upload,
   RefreshCw,
+  Square,
   Trash2,
   PenLine,
   ArrowDownUp,
   X,
   ArrowUpToLine,
 } from "lucide-react";
-import { type Feed, type State, stamp, bytes } from "./api";
-import { udpSummary } from "./Policy";
+import { request, type Feed, type State, stamp, bytes } from "./api";
+import { checks, items, udpSummary } from "./Policy";
 
 function SortRow({ id, children }: { id: string; children: React.ReactNode }) {
   const { setNodeRef, attributes, listeners, transform, transition } =
@@ -64,6 +66,20 @@ export function Nodes({
   choosing,
 }: Props) {
   const [expanded, setExpanded] = useState(false);
+  const [chosen, setChosen] = useState(["delay"]);
+  const [progress, setProgress] = useState<{
+    total: number;
+    done: number;
+  } | null>(null);
+  const [message, setMessage] = useState("");
+  const stop = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  useEffect(
+    () => () => {
+      stop.current = true;
+    },
+    [],
+  );
   const nodes = s.Feeds.flatMap((f) =>
     f.Nodes.map((n) => ({ ...n, source: f.Name, feed: f.ID })),
   );
@@ -78,6 +94,108 @@ export function Nodes({
   const visible = expanded ? s.Order : s.Order.slice(0, 4);
   const order = (Order: string[]) => run("order", { Order }, "候选顺序已更新");
   const shift = (i: number, j: number) => order(arrayMove(s.Order, i, j));
+  function stopMeasure() {
+    stop.current = true;
+    setStopping(true);
+  }
+  async function measure(
+    ids: string[],
+    plannedFor?: (id: string) => string[],
+  ) {
+    const plan = new Map(
+      ids.map((id) => [id, plannedFor ? plannedFor(id) : [...chosen]]),
+    );
+    const activeIds = ids.filter((id) => (plan.get(id)?.length ?? 0) > 0);
+    if (!activeIds.length || progress) return;
+    stop.current = false;
+    setStopping(false);
+    setMessage("");
+    const missed = new Map<string, number>();
+    const paused = new Set<string>();
+    const total = activeIds.reduce((sum, id) => sum + plan.get(id)!.length, 0);
+    let done = 0,
+      skipped = 0,
+      errors = 0;
+    let detail = "";
+    setProgress({ done, total });
+    try {
+      // Keep the original targets when fresh results change the visible rows.
+      for (let i = 0; i < activeIds.length && !stop.current; i++) {
+        const planned = plan.get(activeIds[i])!;
+        const batchItems = planned.filter((item) => !paused.has(item));
+        skipped += planned.length - batchItems.length;
+        if (!batchItems.length) continue;
+        const batch = [activeIds[i]];
+        if (batchItems.length === 1 && batchItems[0] === "delay") {
+          while (batch.length < 8 && i + 1 < activeIds.length) {
+            const next = plan.get(activeIds[i + 1])!;
+            if (next.length !== 1 || next[0] !== "delay") break;
+            batch.push(activeIds[++i]);
+          }
+        }
+        const result = await request("test", {
+          Order: batch,
+          Items: batchItems,
+        });
+        if (result.Value || result.FailedItems?.length) {
+          errors++;
+          detail = result.Value;
+        }
+        for (const item of batchItems) {
+          if (item === "delay") continue;
+          const count = result.FailedItems?.includes(item)
+            ? (missed.get(item) || 0) + 1
+            : 0;
+          missed.set(item, count);
+          if (count === 3) paused.add(item);
+        }
+        done += batch.length * batchItems.length;
+        setProgress({ done: done + skipped, total });
+        if (paused.size)
+          setMessage(
+            [...paused].join("、").toUpperCase() + " 连续三次失败，本轮已暂停",
+          );
+      }
+      setMessage(
+        [
+          (done + skipped < total ? "已停止，" : "") +
+            "已检测 " +
+            done +
+            " / " +
+            total +
+            " 项",
+          errors === 1 && detail
+            ? detail
+            : errors
+              ? errors + " 个节点有未确认的项目，详情见节点列表"
+              : "",
+          skipped
+            ? [...paused].join("、").toUpperCase() +
+              " 连续失败，跳过 " +
+              skipped +
+              " 项"
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      );
+    } catch (e) {
+      setMessage(
+        "已检测 " +
+          done +
+          " / " +
+          total +
+          " 项，" +
+          (e instanceof Error ? e.message : "检测中断"),
+      );
+    } finally {
+      await reload();
+      setProgress(null);
+    }
+  }
+  const chosenLabel = chosen.length
+    ? "检测：" + chosen.map((x) => checks[items.indexOf(x)]).join("、")
+    : "请先勾选检测项目";
   return (
     <>
       <section>
@@ -157,6 +275,29 @@ export function Nodes({
                   ? "稳定恢复后自动切回"
                   : "自动回切已关闭"}
             </span>
+            {orderNodes.length > 0 &&
+              (progress ? (
+                <button
+                  type="button"
+                  onClick={stopMeasure}
+                  disabled={stopping}
+                  title="当前一批完成后停止"
+                >
+                  <Square />
+                  {stopping ? "当前批次结束后停止" : "停止检测"} {progress.done}/
+                  {progress.total} 项
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!chosen.length}
+                  title={chosenLabel}
+                  onClick={() => void measure(orderNodes)}
+                >
+                  <Activity />
+                  检测全部候选 ({orderNodes.length})
+                </button>
+              ))}
             {s.Order.length > 1 && (
               <button
                 disabled={!canSort}
@@ -169,6 +310,39 @@ export function Nodes({
             )}
           </div>
         </header>
+        {orderNodes.length > 0 && (
+          <div className="setting-line">
+            {checks.map((title, i) => (
+              <label key={title} className="opt">
+                <input
+                  type="checkbox"
+                  disabled={!!progress}
+                  checked={chosen.includes(items[i])}
+                  onChange={(e) =>
+                    setChosen(
+                      e.target.checked
+                        ? [...chosen, items[i]]
+                        : chosen.filter((x) => x !== items[i]),
+                    )
+                  }
+                />
+                {title}
+              </label>
+            ))}
+          </div>
+        )}
+        {orderNodes.length > 0 && progress && (
+          <progress
+            aria-label="候选检测进度"
+            max={progress.total}
+            value={progress.done}
+          />
+        )}
+        {orderNodes.length > 0 && message && (
+          <p role="status" className="measure-message">
+            {message}
+          </p>
+        )}
         {!s.Order.length && (
           <p>还未选择候选，互联网转发已阻断。请从下方节点列表加入。</p>
         )}
@@ -212,6 +386,23 @@ export function Nodes({
                             : " · 待确认 TCP 地区")}
                       {s.Active === id ? " · " + udpSummary(n, s) : ""}
                     </p>
+                    {n.Checks.some((d) => d.Attempt > 0) && (
+                      <p>
+                        {n.Checks.map(
+                          (d, idx) =>
+                            ["TCP", "UDP", "QUIC"][idx] +
+                            " " +
+                            (d.Region || d.Code || (d.Attempt ? "未确认" : "未测")) +
+                            (d.Success && !d.Valid
+                              ? "（已过期）"
+                              : d.Error
+                                ? d.Status === "valid"
+                                  ? "（沿用有效结果）"
+                                  : "（异常）"
+                                : ""),
+                        ).join(" · ")}
+                      </p>
+                    )}
                   </div>
                   <Delay node={n} />
                   <div className="tools">
@@ -220,6 +411,14 @@ export function Nodes({
                         使用
                       </button>
                     )}
+                    <button
+                      type="button"
+                      disabled={!!progress || !chosen.length}
+                      title={chosenLabel}
+                      onClick={() => void measure([id])}
+                    >
+                      检测
+                    </button>
                     <button
                       title="设为首选"
                       disabled={!i}
@@ -266,7 +465,19 @@ export function Nodes({
           </button>
         )}
       </section>
-      <NodeList s={s} nodes={nodes} run={run} reload={reload} />
+      <NodeList
+        s={s}
+        nodes={nodes}
+        run={run}
+        chosen={chosen}
+        setChosen={setChosen}
+        progress={progress}
+        stopping={stopping}
+        stopMeasure={stopMeasure}
+        message={message}
+        setMessage={setMessage}
+        measure={measure}
+      />
     </>
   );
 }

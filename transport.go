@@ -29,6 +29,7 @@ const diagGroup = "CNLinkCheck"
 
 // Tests replace these to use a local proxy and controlled HTTP/3 targets.
 var diagAddress = "127.0.0.1:7891"
+var stunServers = []string{"stun.cloudflare.com:3478", "global.stun.twilio.com:3478", "stun.miwifi.com:3478"}
 var quicEndpoints = []string{"https://4.ident.me/", "https://ipv4.icanhazip.com/"}
 var quicTimeout = 6 * time.Second
 var lookupCheckIPv4 = lookupPublicIPv4
@@ -102,7 +103,7 @@ func relay(ctx context.Context, server string) (net.Conn, error) {
 	return c, nil
 }
 func stunIP() string {
-	for _, server := range []string{"stun.cloudflare.com:3478", "global.stun.twilio.com:3478"} {
+	for _, server := range stunServers {
 		ip := stunBinding(server)
 		if ip != "" {
 			return ip
@@ -113,7 +114,15 @@ func stunIP() string {
 func stunBinding(server string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	c, err := relay(ctx, server)
+	host, port, err := net.SplitHostPort(server)
+	if err != nil {
+		return ""
+	}
+	hostIP, err := lookupCheckIPv4(ctx, host)
+	if err != nil {
+		return ""
+	}
+	c, err := relay(ctx, net.JoinHostPort(hostIP.String(), port))
 	if err != nil {
 		return ""
 	}
@@ -134,11 +143,18 @@ func stunBinding(server string) string {
 	if stun.Decode(b[:n], &response) != nil || response.TransactionID != msg.TransactionID || response.Type != stun.BindingSuccess {
 		return ""
 	}
+	var rawIP net.IP
 	var mapped stun.XORMappedAddress
-	if mapped.GetFrom(&response) != nil {
-		return ""
+	if mapped.GetFrom(&response) == nil {
+		rawIP = mapped.IP
+	} else {
+		var legacy stun.MappedAddress
+		if legacy.GetFrom(&response) != nil {
+			return ""
+		}
+		rawIP = legacy.IP
 	}
-	ip, ok := netip.AddrFromSlice(mapped.IP)
+	ip, ok := netip.AddrFromSlice(rawIP)
 	if !ok || !publicIP(ip) {
 		return ""
 	}

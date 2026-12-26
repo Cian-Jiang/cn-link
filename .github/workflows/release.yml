@@ -119,9 +119,9 @@ jobs:
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
 
           **主要更新**
-          - **支持已有反向代理（1Panel / OpenResty / Nginx / Caddy）**：安装脚本改为三选一后台入口（仅本机 SSH 转发 / 本机监听交由已有反向代理 / 公网 IPv4 自签名 HTTPS），并新增宿主机端口占用预检、反代配置指引及 \`curl | bash\` 管道防截断加固。
-          - **维护与更新助手增强**：支持 \`GITHUB_PROXY\` 检查更新回退、稳健解析并持久化 \`CN_LINK_FIREWALL\`、网页“后台访问”预览与续签加快轮询反馈。
-          - **稳定性与安全打磨**：\`ReadTimeout\` 放宽至 60 秒以支持慢速网络上传大订阅文件；为 \`cn-link\` 容器增加 Docker 日志轮转；统一 DB-IP 下载的 IPv4 公网拨号与重定向校验；加固订阅流量头解析、DNS 公网 IPv4 选择及前端候选列表排序防崩溃。
+          - **修复 UDP / STUN 检测**：STUN 探测改为在网关本地预先解析公网 IPv4（与 QUIC 检测一致），解决未选出口或出口阻断时 Mihomo 无法解析 STUN 域名导致 UDP 检测失败的问题，并增加国内 STUN 备用服务器（\`stun.miwifi.com:3478\`）。
+          - **“出口优先级”支持直接检测**：候选列表新增检测项目勾选、顶部“检测全部候选”按钮、每个候选行单独的“检测”按钮，以及已测 TCP / UDP / QUIC 地区摘要。
+          - **支持已有反向代理（1Panel / OpenResty / Nginx / Caddy）与稳定性优化**：包含三选一后台入口、端口占用预检、\`curl | bash\` 管道防截断加固、\`GITHUB_PROXY\` 更新检查回退与容器日志轮转。
 
           详见[部署与反代配置说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)与[使用教程](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/user-guide.md)。
 

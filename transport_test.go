@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/pion/stun/v3"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -302,6 +303,55 @@ func TestQUICPrimaryBackup(t *testing.T) {
 	})
 }
 
+func TestSTUNPrimaryBackupAndIPv4Resolve(t *testing.T) {
+	relay := startSOCKSUDPRelay(t)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var req stun.Message
+			if stun.Decode(buf[:n], &req) != nil {
+				continue
+			}
+			resp, err := stun.Build(
+				stun.NewTransactionIDSetter(req.TransactionID),
+				stun.BindingSuccess,
+				&stun.XORMappedAddress{IP: net.ParseIP("112.74.87.89"), Port: 12345},
+			)
+			if err == nil {
+				_, _ = pc.WriteTo(resp.Raw, from)
+			}
+		}
+	}()
+	_, port, err := net.SplitHostPort(pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := stubCheckEnv(t, "", relay.addr, func(ctx context.Context, host string) (netip.Addr, error) {
+		if host == "backup.stun.test" {
+			return netip.MustParseAddr("127.0.0.1"), nil
+		}
+		return netip.Addr{}, errNoIP
+	})
+	defer restore()
+	stunServers = []string{"primary.stun.test:3478", "backup.stun.test:" + port}
+	ip := stunIP()
+	if ip != "112.74.87.89" {
+		t.Fatalf("stunIP() = %q, want 112.74.87.89", ip)
+	}
+	if relay.packets.Load() == 0 {
+		t.Fatal("STUN query did not use the SOCKS UDP relay")
+	}
+}
+
 func TestQUICBackupLiveHTTP3(t *testing.T) {
 	if os.Getenv("CN_LINK_LIVE_QUIC") != "1" {
 		t.Skip("set CN_LINK_LIVE_QUIC=1 to contact the configured backup via a local SOCKS relay")
@@ -324,7 +374,7 @@ func dnsTestOK(query dns.Msg, data []byte, err error) bool {
 
 func stubCheckEnv(t *testing.T, httpProxy, socksProxy string, lookup func(context.Context, string) (netip.Addr, error)) func() {
 	t.Helper()
-	oldAddr, oldEndpoints, oldTimeout := diagAddress, append([]string(nil), quicEndpoints...), quicTimeout
+	oldAddr, oldStun, oldEndpoints, oldTimeout := diagAddress, append([]string(nil), stunServers...), append([]string(nil), quicEndpoints...), quicTimeout
 	oldLookup, oldQUICTLS, oldDoHTLS := lookupCheckIPv4, quicTLSConfig, dohTLSConfig
 	if httpProxy != "" {
 		diagAddress = httpProxy
@@ -337,6 +387,7 @@ func stubCheckEnv(t *testing.T, httpProxy, socksProxy string, lookup func(contex
 	}
 	return func() {
 		diagAddress = oldAddr
+		stunServers = oldStun
 		quicEndpoints = oldEndpoints
 		quicTimeout = oldTimeout
 		lookupCheckIPv4 = oldLookup
