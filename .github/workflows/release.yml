@@ -79,7 +79,9 @@ jobs:
 
           镜像为 \`$IMAGE:$VERSION\`，支持 amd64、386、arm64 和 arm/v7。安装器优先拉取镜像，也可从本页下载对应架构的镜像包。
 
-          在“设置 → 后台访问”可切换仅本机或公网 HTTPS，修改管理端口并预览证书指纹。新公网入口就绪后 3 分钟内未登录，助手会尝试恢复原入口。默认仅本机访问。
+          **节点和出口策略**　支持节点别名和提供方筛选，独立安排连通性、TCP、UDP、QUIC 检测和自动回切。新增业务 DNS 管理、出口结果有效期和切换清理选项。
+
+          中国大陆出口限制默认关闭。启用后，过期时先限制相应流量，再按设置补测当前节点。UDP 可配置重试和备用切换。公网 ping 固定阻断。详见[使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/user-guide.md)。
 
           **旧版接入**　v1.0.1 和 v1.0.2 用户请先备份，再执行上面的命令一次并启用助手。单独更新镜像不会更新 Compose 和助手。详见[部署说明](https://github.com/$GITHUB_REPOSITORY/blob/$VERSION/docs/deployment.md)。
 

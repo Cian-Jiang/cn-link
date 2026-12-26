@@ -97,7 +97,13 @@ func TestFilterIncludeAndExclude(t *testing.T) {
 	if !r.matchesSource(f, f.Nodes[5]) || r.matchesSource(f, f.Nodes[1]) {
 		t.Fatal("exclude-only filter")
 	}
-	r.Query = "上海 HTTP、广州 SS"
+	r.Query = "回国、ss"
+	if r.matchesSource(f, f.Nodes[0]) {
+		t.Fatal("matched feed or protocol as a name")
+	}
+	f.Nodes[2].Alias = "家庭 备用"
+	r.Protocol = "ss"
+	r.Query = "上海 HTTP、广州 备用"
 	if r.matchesSource(f, f.Nodes[0]) || !r.matchesSource(f, f.Nodes[2]) {
 		t.Fatal("whitespace should require all words in a group")
 	}
@@ -145,5 +151,105 @@ func TestEditSavedFilter(t *testing.T) {
 	r.ID = "deleted"
 	if err := g.change("save-filter", Action{Filter: r}); err == nil {
 		t.Fatal("recreated deleted rule")
+	}
+}
+
+func TestFilterWaitsOnlyForRequiredEvidence(t *testing.T) {
+	n := Node{ID: "new", Name: "东京", Proxy: object{"type": "ss"}}
+	f := Feed{ID: "source", Name: "上海", Nodes: []Node{n}}
+	for _, r := range []NodeFilter{{Status: "untested"}, {UDP: "unknown"}, {Result: "untested"}} {
+		add, pending := additions(Feed{}, f, []NodeFilter{r})
+		if !slices.Equal(add, []string{n.ID}) || len(pending) != 0 {
+			t.Fatalf("known initial state: %v %v", add, pending)
+		}
+	}
+	rule := NodeFilter{ID: "cn", Region: "cn", UDP: "yes", Max: 100}
+	add, pending := additions(Feed{}, f, []NodeFilter{rule, {Query: "上海"}, {Protocol: "http"}})
+	if len(add) != 0 || len(pending) != 1 || !slices.Equal(pending[0].Rules, []string{"cn"}) {
+		t.Fatalf("unexpected pending: %v %v", add, pending)
+	}
+	tcp := Detail{Valid: true, Place: Place{Code: "CN"}}
+	health := Health{Checked: 1, Delay: 100, Known: true}
+	if match, wait := rule.evaluate(n, health, tcp, Detail{}); match || !wait {
+		t.Fatal("missing UDP evidence treated as final")
+	}
+	if match, wait := rule.evaluate(n, health, tcp, Detail{Valid: true}); !match || wait {
+		t.Fatal("did not consume available evidence")
+	}
+	if match, wait := rule.evaluate(n, Health{Checked: 1, Delay: 101, Known: true}, tcp, Detail{}); match || wait {
+		t.Fatal("waited for evidence despite failed delay condition")
+	}
+	n.Proxy["udp"] = false
+	if match, wait := rule.evaluate(n, health, tcp, Detail{}); match || wait {
+		t.Fatal("waited for unsupported UDP")
+	}
+}
+
+func TestFilterUnknownHealthWaits(t *testing.T) {
+	n := Node{ID: "new", Name: "东京", Proxy: object{"type": "ss"}}
+	unknown := Health{Checked: 2, Known: false, Delay: 0, LastDelay: 35, LastChecked: 1}
+	if unknown.Checked == 0 || unknown.Known || unknown.LastDelay == 0 {
+		t.Fatal("fixture")
+	}
+	for _, r := range []NodeFilter{{Result: "ok"}, {Result: "failed"}, {Max: 100}, {Result: "ok", Max: 100}} {
+		match, wait := r.evaluate(n, unknown, Detail{Status: "untested"}, Detail{})
+		if match || !wait {
+			t.Fatalf("unknown matched or settled: %+v match=%v wait=%v", r, match, wait)
+		}
+		if r.matchesHealth(unknown) || r.matchesSample(sample{unknown.LastDelay, true}) && r.Result == "failed" {
+			t.Fatalf("unknown used history: %+v", r)
+		}
+		if r.matchesHealth(unknown) {
+			t.Fatalf("unknown treated as judged: %+v", r)
+		}
+	}
+	ok := NodeFilter{Result: "ok", Max: 100}
+	if match, wait := ok.evaluate(n, Health{Checked: 3, Known: true, Delay: 35, LastDelay: 35}, Detail{}, Detail{}); !match || wait {
+		t.Fatal("known success should match")
+	}
+	if match, wait := ok.evaluate(n, Health{Checked: 3, Known: true, Delay: 0, LastDelay: 35}, Detail{}, Detail{}); match || wait {
+		t.Fatal("known failure should not match success or delay cap")
+	}
+	failed := NodeFilter{Result: "failed"}
+	if match, wait := failed.evaluate(n, Health{Checked: 3, Known: true, Delay: 0}, Detail{}, Detail{}); !match || wait {
+		t.Fatal("known failure should match")
+	}
+	if match, wait := failed.evaluate(n, Health{Checked: 3, Known: true, Delay: 35}, Detail{}, Detail{}); match || wait {
+		t.Fatal("known success should not match failure")
+	}
+	if match, wait := (NodeFilter{Result: "untested"}).evaluate(n, unknown, Detail{}, Detail{}); match || wait {
+		t.Fatal("unknown counted as untested")
+	}
+}
+
+func TestProviderFilterIndependentOfName(t *testing.T) {
+	feed := Feed{ID: "src", Name: "上海来源"}
+	n := Node{ID: "n1", Name: "东京 01", Alias: "客厅", Provider: "上海专线", Proxy: object{"type": "ss"}}
+	plain := Node{ID: "n2", Name: "东京 01", Proxy: object{"type": "http"}}
+	feed.Nodes = []Node{n, plain}
+	nameShanghai := NodeFilter{Query: "上海"}
+	if nameShanghai.matchesSource(feed, n) {
+		t.Fatal("name search hit feed or provider text")
+	}
+	if (NodeFilter{Exclude: "上海"}).matchesSource(feed, n) == false {
+		t.Fatal("exclude shanghai removed tokyo node")
+	}
+	if !(NodeFilter{Query: "东京"}).matchesSource(feed, n) || !(NodeFilter{Query: "客厅"}).matchesSource(feed, n) {
+		t.Fatal("original name or alias missed")
+	}
+	byProvider := NodeFilter{Provider: "上海专线"}
+	if !byProvider.matchesSource(feed, n) || byProvider.matchesSource(feed, plain) {
+		t.Fatal("provider filter mismatch")
+	}
+	combo := NodeFilter{Provider: "上海专线", Feed: "src", Protocol: "ss"}
+	if !combo.matchesSource(feed, n) {
+		t.Fatal("provider did not intersect with feed and protocol")
+	}
+	combo.Protocol = "http"
+	if combo.matchesSource(feed, n) {
+		t.Fatal("protocol intersection ignored")
+	}
+	if !(NodeFilter{}).matchesSource(feed, plain) {
+		t.Fatal("direct import without provider should match empty provider filter")
 	}
 }

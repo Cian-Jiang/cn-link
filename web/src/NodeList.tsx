@@ -1,3 +1,4 @@
+import { Details, attribution, checks, items } from "./Policy";
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -18,6 +19,9 @@ import {
 import {
   request,
   stamp,
+  healthKind,
+  currentDelay,
+  healthLabel,
   type NodeInfo,
   type NodeFilter,
   type State,
@@ -34,20 +38,43 @@ export type Run = (
 // A missing measurement is never a zero-millisecond result. Stable sorting
 // preserves the input order for ties and for nodes without a useful delay.
 export function byDelay(a: NodeInfo, b: NodeInfo, descending = false) {
-  const x = a.Health.Delay,
-    y = b.Health.Delay;
+  const x = currentDelay(a.Health),
+    y = currentDelay(b.Health);
   if (!x || !y) return Number(!x) - Number(!y);
   return descending ? y - x : x - y;
 }
 
 export function Delay({ node: n }: { node: NodeInfo }) {
   const h = n.Health;
+  const kind = healthKind(h);
+  if (kind === "unknown") {
+    return (
+      <span className="delay-unknown" title={healthLabel(h)}>
+        <span className="badge warn">未知</span>
+        <small>
+          {h.Error || "无法确认连通性"} · {stamp(h.Checked)}
+        </small>
+        {!!h.LastChecked && (
+          <small>
+            上次 {h.LastDelay > 0 ? h.LastDelay + " ms" : "未通过"} ·{" "}
+            {stamp(h.LastChecked)}
+          </small>
+        )}
+      </span>
+    );
+  }
   return (
     <span
-      className={"badge " + (h.Delay ? "good" : h.Checked ? "warn" : "")}
+      className={
+        "badge " + (kind === "ok" ? "good" : kind === "failed" ? "warn" : "")
+      }
       title={"检测时间 " + stamp(h.Checked)}
     >
-      {h.Delay ? h.Delay + " ms" : h.Checked ? "未通过" : "未检测"}
+      {kind === "ok"
+        ? h.Delay + " ms"
+        : kind === "failed"
+          ? "未通过"
+          : "未检测"}
       {h.State === "recovering" ? " · 恢复中" : ""}
     </span>
   );
@@ -66,6 +93,11 @@ const defaults = {
   query: "",
   exclude: "",
   feed: "",
+  provider: "",
+  protocol: "",
+  region: "",
+  udp: "",
+  status: "",
   membership: "",
   result: "",
   max: "",
@@ -80,11 +112,21 @@ function describeRule(rule: NodeFilter, s: State) {
     rule.Query ? "包含 “" + rule.Query + "”" : "",
     rule.Exclude ? "排除 “" + rule.Exclude + "”" : "",
     rule.Feed ? s.Feeds.find((f) => f.ID === rule.Feed)?.Name : "所有订阅",
+    rule.Provider ? "提供方 " + rule.Provider : "",
     rule.Membership === "in"
       ? "已加入候选"
       : rule.Membership === "out"
         ? "未加入候选"
         : "",
+    rule.Protocol,
+    rule.Region,
+    rule.UDP &&
+      "UDP " + { yes: "已确认", no: "不支持", unknown: "未知" }[rule.UDP],
+    rule.Status &&
+      "TCP " +
+        { valid: "有效", expired: "过期", failed: "未确认", untested: "未测" }[
+          rule.Status
+        ],
     result[rule.Result],
     rule.Max ? "≤ " + rule.Max + " ms" : "",
   ]
@@ -100,6 +142,9 @@ type Props = {
 };
 
 export function NodeList({ s, nodes, run, reload }: Props) {
+  const [chosen, setChosen] = useState(["delay"]);
+  const [scope, setScope] = useState("all");
+  const [renaming, setRenaming] = useState("");
   const [filters, setFilters] = useState(defaults);
   const [name, setName] = useState("");
   const [editing, setEditing] = useState<{
@@ -116,6 +161,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
   } | null>(null);
   const [message, setMessage] = useState("");
   const stop = useRef(false);
+  const [stopping, setStopping] = useState(false);
   useEffect(
     () => () => {
       stop.current = true;
@@ -125,19 +171,43 @@ export function NodeList({ s, nodes, run, reload }: Props) {
   const candidates = new Map(s.Order.map((id, i) => [id, i + 1]));
   const include = keywordGroups(filters.query);
   const exclude = keywordGroups(filters.exclude).flat();
+  const region = filters.region.trim().toLowerCase();
   const list = nodes.filter((n) => {
     if (filters.feed && filters.feed !== n.feed) return false;
+    if (filters.provider && filters.provider !== n.Provider) return false;
     if (
       filters.membership &&
       candidates.has(n.ID) !== (filters.membership === "in")
     )
       return false;
     const h = n.Health;
-    const result = h.Delay ? "ok" : h.Checked ? "failed" : "untested";
+    const result = healthKind(h);
     if (filters.result && filters.result !== result) return false;
-    if (filters.max && (!h.Delay || h.Delay > Number(filters.max)))
+    if (filters.max && (result !== "ok" || h.Delay > Number(filters.max)))
       return false;
-    const text = [n.Name, n.source, n.Type].join(" ").toLowerCase();
+    if (filters.protocol && filters.protocol !== n.Type) return false;
+    const tcp = n.Checks[0],
+      udp = n.Checks[1];
+    if (
+      region &&
+      (!tcp.Valid ||
+        !tcp.Code ||
+        !(tcp.Code + " " + tcp.Region).toLowerCase().includes(region))
+    )
+      return false;
+    if (filters.status && tcp.Status !== filters.status) return false;
+    if (
+      filters.udp &&
+      filters.udp !==
+        (n.Type === "http" || n.UDP === false
+          ? "no"
+          : udp.Valid
+            ? "yes"
+            : "unknown")
+    )
+      return false;
+    // Name search matches original name and alias only, not feed or provider.
+    const text = [n.Name, n.Original].join(" ").toLowerCase();
     if (exclude.some((term) => text.includes(term))) return false;
     return (
       !include.length ||
@@ -169,43 +239,118 @@ export function NodeList({ s, nodes, run, reload }: Props) {
       bulk ? clear : undefined,
     );
   }
+  function scopedItems(n: NodeInfo) {
+    return chosen.filter((item) => {
+      if (scope === "all") return true;
+      if (item === "delay") return scope === "untested" && !n.Health.Checked;
+      const d = n.Checks[items.indexOf(item) - 1];
+      return scope === "untested" ? !d.Attempt : !!d.Success && !d.Valid;
+    });
+  }
+  const jobs = new Map(nodes.map((n) => [n.ID, scopedItems(n)]));
+  const eligible = (id: string) => !!jobs.get(id)?.length;
+  const targets = (selected.size ? picked : list)
+    .map((n) => n.ID)
+    .filter(eligible);
+  const candidateTargets = s.Order.filter(eligible);
+
   async function measure(ids: string[]) {
     if (!ids.length || progress) return;
     stop.current = false;
+    setStopping(false);
     setMessage("");
-    let done = 0;
-    setProgress({ done, total: ids.length });
+    const missed = new Map<string, number>();
+    const paused = new Set<string>();
+    const total = ids.reduce((sum, id) => sum + jobs.get(id)!.length, 0);
+    let done = 0,
+      skipped = 0,
+      errors = 0;
+    let detail = "";
+    setProgress({ done, total });
     try {
-      // Snapshot the scope once. Live results may move or hide rows as we work.
-      while (done < ids.length && !stop.current) {
-        const batch = ids.slice(done, done + 8);
-        await request("test", { Order: batch });
-        done += batch.length;
-        setProgress({ done, total: ids.length });
+      // Keep the original targets when fresh results change the visible rows.
+      for (let i = 0; i < ids.length && !stop.current; i++) {
+        const planned = jobs.get(ids[i])!;
+        const batchItems = planned.filter((item) => !paused.has(item));
+        skipped += planned.length - batchItems.length;
+        if (!batchItems.length) continue;
+        const batch = [ids[i]];
+        if (batchItems.length === 1 && batchItems[0] === "delay") {
+          while (batch.length < 8 && i + 1 < ids.length) {
+            const next = jobs.get(ids[i + 1])!;
+            if (next.length !== 1 || next[0] !== "delay") break;
+            batch.push(ids[++i]);
+          }
+        }
+        const result = await request("test", {
+          Order: batch,
+          Items: batchItems,
+        });
+        if (result.Value || result.FailedItems?.length) {
+          errors++;
+          detail = result.Value;
+        }
+        for (const item of batchItems) {
+          if (item === "delay") continue;
+          const count = result.FailedItems?.includes(item)
+            ? (missed.get(item) || 0) + 1
+            : 0;
+          missed.set(item, count);
+          if (count === 3) paused.add(item);
+        }
+        done += batch.length * batchItems.length;
+        setProgress({ done: done + skipped, total });
+        if (paused.size)
+          setMessage(
+            [...paused].join("、").toUpperCase() + " 连续三次失败，本轮已暂停",
+          );
       }
       setMessage(
-        done === ids.length
-          ? "已检测 " + done + " 个节点"
-          : "已停止，完成 " + done + " / " + ids.length,
+        [
+          (done + skipped < total ? "已停止，" : "") +
+            "已检测 " +
+            done +
+            " / " +
+            total +
+            " 项",
+          errors === 1 && detail
+            ? detail
+            : errors
+              ? errors + " 个节点有未确认的项目，详情见节点列表"
+              : "",
+          skipped
+            ? [...paused].join("、").toUpperCase() +
+              " 连续失败，跳过 " +
+              skipped +
+              " 项"
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
       );
     } catch (e) {
       setMessage(
-        "已完成 " +
+        "已检测 " +
           done +
           " / " +
-          ids.length +
-          "，" +
+          total +
+          " 项，" +
           (e instanceof Error ? e.message : "检测中断"),
       );
     } finally {
-      setProgress(null);
       await reload();
+      setProgress(null);
     }
   }
   const filtered = Boolean(
     include.length ||
     exclude.length ||
     filters.feed ||
+    filters.provider ||
+    filters.protocol ||
+    filters.region ||
+    filters.udp ||
+    filters.status ||
     filters.membership ||
     filters.result ||
     filters.max,
@@ -222,6 +367,11 @@ export function NodeList({ s, nodes, run, reload }: Props) {
           Query: filters.query,
           Exclude: filters.exclude,
           Feed: filters.feed,
+          Provider: filters.provider,
+          Protocol: filters.protocol,
+          Region: filters.region,
+          UDP: filters.udp,
+          Status: filters.status,
           Membership: filters.membership,
           Result: filters.result,
           Max: Number(filters.max),
@@ -242,6 +392,11 @@ export function NodeList({ s, nodes, run, reload }: Props) {
       query: r.Query,
       exclude: r.Exclude,
       feed: r.Feed,
+      provider: r.Provider,
+      protocol: r.Protocol,
+      region: r.Region,
+      udp: r.UDP,
+      status: r.Status,
       membership: r.Membership,
       result: r.Result,
       max: r.Max ? String(r.Max) : "",
@@ -263,7 +418,6 @@ export function NodeList({ s, nodes, run, reload }: Props) {
     clear();
   }
   const pending = s.Feeds.reduce((count, f) => count + f.Pending, 0);
-  const targets = picked.length ? picked : list;
   return (
     <section className="node-panel">
       <header>
@@ -278,22 +432,104 @@ export function NodeList({ s, nodes, run, reload }: Props) {
             type="button"
             onClick={() => {
               stop.current = true;
+              setStopping(true);
             }}
+            disabled={stopping}
             title="当前一批完成后停止"
           >
             <Square />
-            停止检测 {progress.done}/{progress.total}
+            {stopping ? "当前批次结束后停止" : "停止检测"} {progress.done}/
+            {progress.total} 项
           </button>
         ) : (
           <button
-            disabled={!targets.length}
-            onClick={() => measure(targets.map((n) => n.ID))}
+            disabled={!targets.length || !chosen.length}
+            onClick={() => measure(targets)}
           >
             <Activity />
-            {picked.length ? "检测已选" : "检测当前列表"} ({targets.length})
+            {selected.size ? "检测已选" : "检测当前列表"} ({targets.length})
           </button>
         )}
       </header>
+      {progress && (
+        <progress
+          aria-label="检测进度"
+          max={progress.total}
+          value={progress.done}
+        />
+      )}
+      {message && (
+        <p role="status" className="measure-message">
+          {message}
+        </p>
+      )}
+      <div className="check-options">
+        <div className="setting-line">
+          {checks.map((title, i) => (
+            <label key={title} className="opt">
+              <input
+                type="checkbox"
+                disabled={!!progress}
+                checked={chosen.includes(items[i])}
+                onChange={(e) =>
+                  setChosen(
+                    e.target.checked
+                      ? [...chosen, items[i]]
+                      : chosen.filter((x) => x !== items[i]),
+                  )
+                }
+              />
+              {title}
+            </label>
+          ))}
+        </div>
+        <div className="setting-line">
+          <select
+            aria-label="检测范围"
+            value={scope}
+            disabled={!!progress}
+            onChange={(e) => setScope(e.target.value)}
+          >
+            <option value="all">全部所选项目</option>
+            <option value="untested">仅未检测</option>
+            <option value="expired">仅已过期</option>
+          </select>
+          <button
+            disabled={!!progress || !candidateTargets.length}
+            onClick={() => measure(candidateTargets)}
+          >
+            检测全部候选 ({candidateTargets.length})
+          </button>
+          <button
+            disabled={!!progress || !picked.length || !chosen.length}
+            onClick={() =>
+              run(
+                "clear-results",
+                { Order: picked.map((n) => n.ID), Items: chosen },
+                "已清除已选节点的指定结果",
+                () => setMessage(""),
+              )
+            }
+          >
+            清除已选结果
+          </button>
+        </div>
+        <p>
+          检测范围按每个节点的各项结果分别判断。出口查询会访问外部服务。
+          {scope === "expired" && "连通性和延迟没有有效期。"}
+          {attribution}
+        </p>
+        {picked.length > 0 && chosen.length > 0 && (
+          <p>
+            清除操作不受检测范围限制，将清除勾选的 {picked.length} 个节点的
+            {chosen.map((x) => checks[items.indexOf(x)]).join("、")}结果。
+            {s.Settings.Mainland &&
+              picked.some((n) => n.ID === s.Active) &&
+              chosen.includes("tcp") &&
+              "清除当前 TCP 结果可能导致出口切换或中断。"}
+          </p>
+        )}
+      </div>
       <div className="rule-name">
         <label className="keyword-field">
           {editing ? "编辑筛选 · 名称（选填）" : "筛选名称（选填）"}
@@ -335,7 +571,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
         </label>
       </div>
       <p className="keyword-help">
-        用顿号或逗号分组，命中任一组即可。包含组内用空格表示同时满足。排除词优先。
+        只查原名和自定义名。用顿号或逗号分组，命中任一组即可。包含组内用空格表示同时满足。排除词优先。
       </p>
       <div className="node-filter">
         <select
@@ -347,6 +583,67 @@ export function NodeList({ s, nodes, run, reload }: Props) {
           {s.Feeds.map((f) => (
             <option key={f.ID} value={f.ID}>
               {f.Name}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="提供方"
+          value={filters.provider}
+          onChange={(e) => filter("provider", e.target.value)}
+        >
+          <option value="">全部提供方</option>
+          {[
+            ...new Set(
+              [
+                ...nodes.map((n) => n.Provider),
+                filters.provider,
+                ...s.Filters.map((r) => r.Provider),
+              ].filter(Boolean),
+            ),
+          ]
+            .sort()
+            .map((name) => (
+              <option key={name} value={name}>
+                {name}
+              </option>
+            ))}
+        </select>
+        <input
+          aria-label="出口地区"
+          placeholder="地区或国家码"
+          value={filters.region}
+          onChange={(e) => filter("region", e.target.value)}
+        />
+        <select
+          aria-label="UDP 状态"
+          value={filters.udp}
+          onChange={(e) => filter("udp", e.target.value)}
+        >
+          <option value="">全部 UDP 状态</option>
+          <option value="yes">已取得 UDP 出口 IP</option>
+          <option value="no">不支持</option>
+          <option value="unknown">未知</option>
+        </select>
+        <select
+          aria-label="TCP 检测状态"
+          value={filters.status}
+          onChange={(e) => filter("status", e.target.value)}
+        >
+          <option value="">全部 TCP 出口结果</option>
+          <option value="valid">有效</option>
+          <option value="expired">已过期</option>
+          <option value="untested">未检测</option>
+          <option value="failed">未确认（查询失败或地区未知）</option>
+        </select>
+        <select
+          aria-label="协议类型"
+          value={filters.protocol}
+          onChange={(e) => filter("protocol", e.target.value)}
+        >
+          <option value="">全部协议</option>
+          {[...new Set(nodes.map((n) => n.Type))].sort().map((t) => (
+            <option key={t} value={t}>
+              {t.toUpperCase()}
             </option>
           ))}
         </select>
@@ -364,7 +661,7 @@ export function NodeList({ s, nodes, run, reload }: Props) {
           value={filters.result}
           onChange={(e) => filter("result", e.target.value)}
         >
-          <option value="">全部检测结果</option>
+          <option value="">全部连通性结果</option>
           <option value="ok">检测通过</option>
           <option value="failed">未通过</option>
           <option value="untested">未检测</option>
@@ -483,22 +780,10 @@ export function NodeList({ s, nodes, run, reload }: Props) {
       )}
       {pending > 0 && (
         <p role="status">
-          有 {pending} 个新增节点正在等待测速结果，符合条件后将追加到候选。
+          有 {pending} 个新增节点等待检测结果，符合条件后将追加到候选。
         </p>
       )}
       <p className="node-note">延迟由网关测得，列表排序不改变出口优先级。</p>
-      {progress && (
-        <progress
-          aria-label="检测进度"
-          max={progress.total}
-          value={progress.done}
-        />
-      )}
-      {message && (
-        <p role="status" className="measure-message">
-          {message}
-        </p>
-      )}
       <div className="bulk-bar">
         <label className="pick-all">
           <input
@@ -516,8 +801,9 @@ export function NodeList({ s, nodes, run, reload }: Props) {
         </label>
         <span aria-live="polite" className="selection-count">
           已选 {picked.length}
+          {selected.size > picked.length && "（仅操作可见节点）"}
         </span>
-        {picked.length > 0 && (
+        {selected.size > 0 && (
           <button className="plain" onClick={clear} title="清空勾选">
             <X />
             取消选择
@@ -572,31 +858,114 @@ export function NodeList({ s, nodes, run, reload }: Props) {
               />
               <span className="grow">
                 <b>{n.Name}</b>
+                {n.Name !== n.Original && (
+                  <span className="node-meta">原名 {n.Original}</span>
+                )}
                 {rank && (
                   <span className="badge rank">
                     {s.Active === n.ID ? "使用中 · " : ""}候选 #{rank}
                   </span>
                 )}
                 <span className="node-meta">
-                  {n.source} · {n.Type.toUpperCase()} · UDP{" "}
-                  {n.UDP === true
-                    ? "已声明支持"
-                    : n.UDP === false
-                      ? "关闭"
-                      : "未声明"}{" "}
-                  · {stamp(n.Health.Checked)}
+                  {n.source}
+                  {n.Provider ? " · " + n.Provider : ""} ·{" "}
+                  {n.Type.toUpperCase()} · UDP{" "}
+                  {n.Type === "http"
+                    ? "不支持"
+                    : n.UDP === true
+                      ? "已声明支持"
+                      : n.UDP === false
+                        ? "关闭"
+                        : "未声明"}{" "}
+                  · 连通性检测 {stamp(n.Health.Checked)}
                 </span>
               </span>
             </label>
             <Delay node={n} />
             <div className="tools">
-              <button disabled={!!progress} onClick={() => measure([n.ID])}>
+              <button title="修改节点名称" onClick={() => setRenaming(n.ID)}>
+                <PenLine />
+              </button>
+              <button
+                disabled={!!progress || !eligible(n.ID)}
+                title={
+                  eligible(n.ID)
+                    ? jobs
+                        .get(n.ID)!
+                        .map((x) => checks[items.indexOf(x)])
+                        .join("、")
+                    : "没有符合范围的检测项目"
+                }
+                onClick={() => measure([n.ID])}
+              >
                 检测
               </button>
               <button onClick={() => change([n.ID], !rank)}>
                 {rank ? "移出候选" : "加入候选"}
               </button>
             </div>
+            <details>
+              <summary>
+                {n.Checks.map(
+                  (d, i) =>
+                    ["TCP", "UDP", "QUIC"][i] +
+                    " " +
+                    (d.Region || d.Code || (d.Attempt ? "未确认" : "未测")) +
+                    (d.Success && !d.Valid
+                      ? "（已过期）"
+                      : d.Error
+                        ? d.Status === "valid"
+                          ? "（本次未确认，沿用有效结果）"
+                          : "（检测异常）"
+                        : ""),
+                ).join(" · ")}
+                {s.Settings.Mainland &&
+                n.Checks[0].Code &&
+                n.Checks[0].Code !== "CN"
+                  ? " · 地区不符"
+                  : ""}
+              </summary>
+              <Details n={n} s={s} />
+            </details>
+            {renaming === n.ID && (
+              <form
+                className="tools alias-edit"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void run(
+                    "alias",
+                    {
+                      ID: n.ID,
+                      Name: new FormData(e.currentTarget).get("Name"),
+                    },
+                    "已保存节点名称",
+                    () => setRenaming(""),
+                  );
+                }}
+              >
+                <input
+                  autoFocus
+                  name="Name"
+                  aria-label="自定义名称"
+                  placeholder={n.Original}
+                  defaultValue={n.Name === n.Original ? "" : n.Name}
+                />
+                <button className="primary">保存</button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    run("alias", { ID: n.ID, Name: "" }, "已恢复原名", () =>
+                      setRenaming(""),
+                    )
+                  }
+                >
+                  恢复原名
+                </button>
+                <button type="button" onClick={() => setRenaming("")}>
+                  取消
+                </button>
+              </form>
+            )}
           </div>
         );
       })}

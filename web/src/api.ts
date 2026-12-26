@@ -5,7 +5,26 @@ export type Settings = {
   Port: number;
   Interval: number;
   AllowDirect: boolean;
-  AllowICMP: boolean;
+  Monitor: boolean;
+  Failover: boolean;
+  Restore: boolean;
+  Bulk: boolean;
+  RestoreEvery: number;
+  BulkEvery: number;
+  GeoEvery: number;
+  GeoAuto: boolean;
+  Mainland: boolean;
+  OnUse: boolean;
+  OnUseUDP: boolean;
+  OnUseQUIC: boolean;
+  UDPRetry: number;
+  UDPRetryEvery: number;
+  CloseOld: boolean;
+  UDPMode: string;
+  DNS: string[];
+  Plans: { Enabled: boolean; Every: number; Lifetime: number; Scope: string }[];
+  OnAdd: boolean[];
+  OnChange: boolean[];
 };
 export type Peer = {
   Name: string;
@@ -16,12 +35,37 @@ export type Peer = {
   TX: number;
   Handshake: number;
 };
+export type Health = {
+  State: string;
+  Checked: number;
+  Delay: number;
+  Known: boolean;
+  Error: string;
+  LastDelay: number;
+  LastChecked: number;
+  Success?: number;
+  Fail?: number;
+};
 export type NodeInfo = {
+  Original: string;
+  Provider: string;
+  Checks: {
+    IP: string;
+    Success: number;
+    Attempt: number;
+    Error: string;
+    Code: string;
+    Region: string;
+    Network: string;
+    ASN: number;
+    Status: string;
+    Valid: boolean;
+  }[];
   Name: string;
   ID: string;
   Type: string;
   UDP?: boolean;
-  Health: { State: string; Delay: number; Checked: number };
+  Health: Health;
 };
 export type NodeFilter = {
   ID: string;
@@ -29,6 +73,11 @@ export type NodeFilter = {
   Query: string;
   Exclude: string;
   Feed: string;
+  Provider: string;
+  Protocol: string;
+  Region: string;
+  UDP: string;
+  Status: string;
   Membership: string;
   Result: string;
   Max: number;
@@ -54,7 +103,12 @@ export type WebSettings = {
   Available: boolean;
   Busy: boolean;
   Changing: boolean;
-  Plan: { IP: string; Port: number; Fingerprint: string; Renew?: boolean } | null;
+  Plan: {
+    IP: string;
+    Port: number;
+    Fingerprint: string;
+    Renew?: boolean;
+  } | null;
   Message: string;
   Failed: boolean;
   CertExpires: number;
@@ -63,6 +117,9 @@ export type WebSettings = {
 };
 export type State = {
   WebAccess: WebSettings;
+  DefaultDNS: string[];
+  UDPBlocked: boolean;
+  Geo: { Version: string; Updated: number; Busy: boolean };
   DefaultProbes: string[];
   Peers: Peer[];
   Feeds: Feed[];
@@ -106,7 +163,8 @@ export async function request(op: string, data?: unknown) {
       throw Error("服务器返回了无效响应");
     }
   }
-  if (!res.ok) throw Error(result.Error || "请求失败（HTTP " + res.status + "）");
+  if (!res.ok)
+    throw Error(result.Error || "请求失败（HTTP " + res.status + "）");
   return result;
 }
 export function bytes(v: number) {
@@ -138,3 +196,44 @@ export const age = (n: number) => {
 };
 export const recent = (p: Peer) =>
   p.Enabled && Date.now() / 1000 - p.Handshake < 180;
+
+// Do not treat Delay == 0 as failure. Unknown attempts keep history for display only.
+export function healthKind(h: Health) {
+  if (!h.Checked) return "untested";
+  if (!h.Known) return "unknown";
+  return h.Delay > 0 ? "ok" : "failed";
+}
+
+export function currentDelay(h: Health) {
+  return healthKind(h) === "ok" ? h.Delay : 0;
+}
+
+export function healthLabel(h: Health) {
+  const kind = healthKind(h);
+  if (kind === "untested") return "连通性未检测";
+  if (kind === "ok")
+    return (
+      h.Delay +
+      " ms" +
+      (h.Checked ? " · " + stamp(h.Checked) : "") +
+      (h.State === "recovering" ? " · 恢复中" : "")
+    );
+  if (kind === "failed")
+    return (
+      "连通性未通过" +
+      (h.Checked ? " · " + stamp(h.Checked) : "") +
+      (h.State === "recovering" ? " · 恢复中" : "")
+    );
+  const last = h.LastChecked
+    ? " · 上次 " +
+      (h.LastDelay > 0 ? h.LastDelay + " ms" : "未通过") +
+      " · " +
+      stamp(h.LastChecked)
+    : "";
+  return (
+    "连通性未知" +
+    (h.Error ? " · " + h.Error : "") +
+    (h.Checked ? " · " + stamp(h.Checked) : "") +
+    last
+  );
+}

@@ -31,7 +31,6 @@ import {
   Router,
   Server,
   Settings2,
-  ShieldCheck,
   ShieldAlert,
   Trash2,
   X,
@@ -42,11 +41,12 @@ import {
   age,
   recent,
   stamp,
+  healthLabel,
   type State,
   type Peer,
   type Feed,
 } from "./api";
-import { ProbeTargets } from "./ProbeTargets";
+import { Policy, Details, udpSummary } from "./Policy";
 import { WebAccess } from "./WebAccess";
 import { Components } from "./Components";
 import { Nodes } from "./Nodes";
@@ -238,11 +238,16 @@ function FeedFields({ feed: f }: { feed?: Feed }) {
             hint={f ? "留空保留原地址" : "https://…"}
           />
           <Field
-            label="每隔多少小时自动更新"
+            label="更新周期（小时，0 表示仅手动）"
             name="Hours"
             type="number"
-            value={f?.Hours || 6}
+            value={f?.Hours ?? 6}
           />
+          {f && (
+            <p>
+              更换地址会立即拉取节点。地址不变时只保存设置，需刷新节点请在订阅列表点击“更新”。
+            </p>
+          )}
           <p>
             支持 Clash YAML、节点 URI 列表和 Base64
             订阅。只导入节点，不采用服务商的分流规则。
@@ -261,7 +266,9 @@ function App() {
     [modal, setModal] = useState<Modal>(),
     [offline, setOffline] = useState(false);
   const lock = useRef(false),
-    seq = useRef(0);
+    seq = useRef(0),
+    selectSeq = useRef(0);
+  const [choosing, setChoosing] = useState("");
   function dialog(m?: Modal) {
     setError("");
     setModal(m);
@@ -281,6 +288,9 @@ function App() {
   useEffect(() => {
     const expire = () => {
       seq.current++;
+      selectSeq.current++;
+      setChoosing("");
+      setNotice("");
       setState(null);
       setPage(sessionStorage.getItem("appUpgrade") ? 3 : 0);
       dialog();
@@ -339,6 +349,25 @@ function App() {
       lock.current = false;
     }
   }
+  async function selectExit(id: string) {
+    const i = ++selectSeq.current;
+    setChoosing(id);
+    setError("");
+    setNotice("正在确认所选出口，可继续改选其他节点");
+    try {
+      await request("select", { ID: id });
+      if (i !== selectSeq.current) return;
+      await reload();
+      if (i === selectSeq.current) setNotice("请查看实际使用的出口和限制原因");
+    } catch (e) {
+      if (i !== selectSeq.current) return;
+      setNotice("");
+      setError(e instanceof Error ? e.message : "切换失败");
+      await reload();
+    } finally {
+      if (i === selectSeq.current) setChoosing("");
+    }
+  }
   function login(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     void run("login", { Password: new FormData(e.currentTarget).get("pwd") });
@@ -383,7 +412,17 @@ function App() {
     );
   const s = state,
     c = s.Settings;
-  const active = s.Feeds.flatMap((f) => f.Nodes).find((n) => n.ID === s.Active);
+  const nodes = s.Feeds.flatMap((f) => f.Nodes);
+  const active = nodes.find((n) => n.ID === s.Active);
+  const candidateIds = new Set(s.Order);
+  const noMainland =
+    c.Mainland &&
+    !nodes.some(
+      (n) =>
+        candidateIds.has(n.ID) &&
+        n.Checks[0].Valid &&
+        n.Checks[0].Code === "CN",
+    );
   const blocked = s.Active === "REJECT" || !s.Running;
   const direct = s.Active === "VPS-EMERGENCY";
   const status = offline
@@ -417,7 +456,7 @@ function App() {
     dialog({
       title: f?.Local ? "重新上传文件" : f ? "编辑订阅" : "添加订阅",
       content: <FeedFields feed={f} />,
-      label: f?.Local ? "替换文件" : f ? "保存并更新" : "导入节点",
+      label: f?.Local ? "替换文件" : f ? "保存" : "导入节点",
       action: (d) => {
         if (d.has("File")) {
           if (f) d.set("ID", f.ID);
@@ -430,8 +469,9 @@ function App() {
             Name: d.get("Name"),
             URL: d.get("URL"),
             Hours: Number(d.get("Hours")),
+            EditSchedule: true,
           },
-          "订阅已更新",
+          f ? "订阅设置已保存" : "订阅已导入",
         );
       },
     });
@@ -635,8 +675,7 @@ function App() {
                             ? "正在检测候选节点…"
                             : active
                               ? "全部客户端共用此出口 · " +
-                                (active.Health.Delay || "—") +
-                                " ms"
+                                healthLabel(active.Health)
                               : direct
                                 ? "所有候选节点均不可用"
                                 : "等待可用节点，未放行互联网流量。"}
@@ -647,25 +686,25 @@ function App() {
                       <ChevronRight />
                     </button>
                     <button
-                      disabled={blocked}
+                      disabled={blocked || (!active && !direct)}
                       className="glass"
                       onClick={() =>
-                        run("exit", {}, "", (ip) =>
-                          dialog({
-                            title: "出口 IP",
-                            content: (
-                              <>
-                                <h2>{ip}</h2>
-                                <p>
-                                  经当前代理出口查询到的公网 IP。请从家中设备另行核对实际路径。
-                                </p>
-                              </>
-                            ),
-                          }),
-                        )
+                        active
+                          ? run(
+                              "test",
+                              { Order: [active.ID], Items: ["tcp"] },
+                              "",
+                              (msg) => setNotice(msg || "已更新出口信息"),
+                            )
+                          : run("exit", {}, "", (ip) =>
+                              dialog({
+                                title: "VPS 出口 IP",
+                                content: <h2>{ip}</h2>,
+                              }),
+                            )
                       }
                     >
-                      检测出口
+                      {direct ? "检测 VPS 出口" : "检测 TCP 出口"}
                     </button>
                   </div>
                 </div>
@@ -678,6 +717,45 @@ function App() {
                   {blocked ? <ShieldAlert /> : <Cloud />}
                 </div>
               </section>
+              <section>
+                <header>
+                  <h2>出口信息</h2>
+                  <span className="badge">
+                    {c.Mainland ? "仅限中国大陆" : "不限地区"}
+                  </span>
+                </header>
+                {active && !blocked ? (
+                  <>
+                    <p>
+                      当前实际出口 {active.Name}
+                      {active.Provider && " · " + active.Provider}
+                      {" · "}
+                      {udpSummary(active, s)}
+                      {active.Name !== active.Original &&
+                        " · 原名 " + active.Original}
+                    </p>
+                    {choosing && choosing !== active.ID && (
+                      <p>正在确认其他节点，当前仍使用上述出口，可继续改选。</p>
+                    )}
+                    <Details n={active} s={s} />
+                  </>
+                ) : (
+                  <p>
+                    {!s.Running
+                      ? "代理内核尚未就绪，暂不转发业务流量。"
+                      : direct
+                        ? "正在临时使用 VPS 直连，目标会看到 VPS IP。"
+                        : !s.Order.length
+                          ? "请在订阅与节点中加入候选。"
+                          : noMainland
+                            ? "候选中没有有效的中国大陆 TCP 出口，已阻断互联网流量。可在节点列表检测 TCP 出口。"
+                            : s.Probing
+                              ? "正在检查候选，等待可用出口。"
+                              : "暂无可用出口，业务 TCP 和 UDP 均未放行。请查看下方运行记录。"}
+                  </p>
+                )}
+              </section>
+
               <section className="metrics">
                 {group(
                   "WireGuard",
@@ -907,6 +985,8 @@ function App() {
               s={s}
               run={run}
               reload={reload}
+              select={selectExit}
+              choosing={choosing}
               edit={editFeed}
               remove={(f) =>
                 confirm(
@@ -923,106 +1003,7 @@ function App() {
           )}
           {page === 3 && (
             <>
-              <section>
-                <header>
-                  <h2>故障转移</h2>
-                  <ShieldCheck />
-                </header>
-                <form
-                  key={JSON.stringify(c)}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const d = new FormData(e.currentTarget);
-                    void run(
-                      "policy",
-                      {
-                        Settings: {
-                          ...c,
-                          Interval: Number(d.get("Interval")),
-                          Probes: d.getAll("Probes"),
-                          AllowDirect: d.get("policy") === "direct",
-                          AllowICMP: d.get("icmp") === "tunnel",
-                        },
-                      },
-                      "故障策略已生效",
-                    );
-                  }}
-                >
-                  <Field
-                    name="Interval"
-                    label="检测间隔（秒）"
-                    type="number"
-                    value={c.Interval}
-                  />
-                  <ProbeTargets s={s} />
-                  <p>
-                    每个网址最多等待 5
-                    秒。连续两轮全部失败才切换，已失效节点连续两轮成功后按优先级切回。
-                  </p>
-                  <h3>所有候选节点均失效时</h3>
-                  <label className="choice">
-                    <input
-                      name="policy"
-                      value="block"
-                      type="radio"
-                      defaultChecked={!c.AllowDirect}
-                    />
-                    <span>
-                      停止互联网访问（默认）
-                      <p>继续检测候选，不使用 VPS 直连。</p>
-                    </span>
-                  </label>
-                  <label className="choice">
-                    <input
-                      name="policy"
-                      value="direct"
-                      type="radio"
-                      defaultChecked={c.AllowDirect}
-                    />
-                    <span>
-                      临时使用 VPS 直连
-                      <p>
-                        目标网站将看到 VPS 的公网 IP。节点恢复后自动切回代理。
-                      </p>
-                    </span>
-                  </label>
-                  <h3>隧道 ICMP（ping）</h3>
-                  <label className="choice">
-                    <input
-                      name="icmp"
-                      value="gateway"
-                      type="radio"
-                      defaultChecked={!c.AllowICMP}
-                    />
-                    <span>
-                      仅允许 ping 隧道网关（默认）
-                      <p>
-                        允许客户端 ping 隧道网关测试 WireGuard
-                        连通性，不向代理隧道转发公网 ICMP。
-                      </p>
-                    </span>
-                  </label>
-                  <label className="choice">
-                    <input
-                      name="icmp"
-                      value="tunnel"
-                      type="radio"
-                      defaultChecked={c.AllowICMP}
-                    />
-                    <span>
-                      允许客户端经隧道发送 IPv4 ICMP
-                      <p>
-                        放行 ping 和路径 MTU 分片协商。多数代理协议不转发
-                        ICMP，ping 公网可能由本地内核回应，不代表回国节点可用。
-                      </p>
-                    </span>
-                  </label>
-                  <button className="primary">
-                    <Check />
-                    保存策略
-                  </button>
-                </form>
-              </section>
+              <Policy key={JSON.stringify(c)} s={s} run={run} reload={reload} />
               <WebAccess access={s.WebAccess} host={c.Host} reload={reload} />
               <Components />
               <section>

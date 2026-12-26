@@ -31,21 +31,19 @@ func nft(script string) error { return command(script+"\n", "nft", "-f", "-") }
 
 // This table lives in the container namespace. Install it as one transaction,
 // before bringing up WireGuard. Membership expires even if the manager dies.
-func firewall(allowICMP bool) string {
-	icmpForward := ""
-	if allowICMP {
-		icmpForward = "  iifname \"wg0\" oifname \"cn-tun\" iifname @open_if meta l4proto icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept\n"
-	}
+func firewall() string {
 	return `
 add table inet cnlink
 delete table inet cnlink
 table inet cnlink {
+ set gateway4 { type ipv4_addr; }
+ set udp_if { type ifname; flags timeout; }
  set open_if { type ifname; flags timeout; }
  set permitted { type mark; flags timeout; }
  set private4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } }
  chain input {
   type filter hook input priority -10; policy accept;
-  iifname "wg0" meta l4proto icmp icmp type echo-request accept
+  iifname "wg0" ip daddr @gateway4 meta l4proto icmp icmp type echo-request accept
   iifname "wg0" drop
  }
  chain forward {
@@ -53,8 +51,12 @@ table inet cnlink {
   meta nfproto ipv6 drop
   iifname "wg0" oifname "cn-tun" iifname @open_if ip daddr 198.18.0.2 meta l4proto { udp, tcp } th dport 53 accept
   iifname "wg0" ip daddr @private4 drop
-  iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto { tcp, udp } accept
-` + icmpForward + `  iifname "cn-tun" oifname "wg0" oifname @open_if accept
+  iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto tcp accept
+  iifname "wg0" oifname "cn-tun" iifname @open_if udp dport 53 accept
+  iifname "wg0" oifname "cn-tun" iifname @udp_if meta l4proto udp accept
+  iifname "cn-tun" oifname "wg0" oifname @open_if udp sport 53 accept
+  iifname "cn-tun" oifname "wg0" oifname @udp_if meta l4proto udp accept
+  iifname "cn-tun" oifname "wg0" oifname @open_if meta l4proto tcp accept
  }
  chain output {
   type filter hook output priority -10; policy accept;
@@ -66,14 +68,14 @@ table inet cnlink {
 `
 }
 
-func applyFirewall(allowICMP bool) error {
-	return nft(firewall(allowICMP))
-}
-
-func gate(target string) error {
-	s := "flush set inet cnlink open_if\nflush set inet cnlink permitted\n"
+func gate(target string) error { return forwardGate(target, false) }
+func forwardGate(target string, blocked bool) error {
+	s := "flush set inet cnlink open_if\nflush set inet cnlink permitted\nflush set inet cnlink udp_if\n"
 	if target != "" && target != reject {
 		s += "add element inet cnlink open_if { \"wg0\" timeout 15s }\n"
+		if !blocked {
+			s += "add element inet cnlink udp_if { \"wg0\" timeout 15s }\n"
+		}
 		if target == direct {
 			s += "add element inet cnlink permitted { 7102 timeout 15s }\n"
 		}
@@ -86,8 +88,8 @@ func routes() error {
 	}
 	return ip("-4", "route", "replace", "default", "dev", "cn-tun", "table", "177")
 }
-func initNetwork(allowICMP bool) error {
-	if err := applyFirewall(allowICMP); err != nil {
+func initNetwork() error {
+	if err := nft(firewall()); err != nil {
 		return err
 	}
 	if _, err := net.InterfaceByName("wg0"); err != nil {
@@ -120,8 +122,8 @@ func validateSettings(s Settings) error {
 	if s.Port < 1 || s.Port > 65535 {
 		return errors.New("UDP 端口应为 1–65535")
 	}
-	if s.Interval < 10 || s.Interval > 3600 {
-		return errors.New("检测间隔应为 10–3600 秒")
+	if s.Interval < 1 {
+		return errors.New("请填写正数检测间隔")
 	}
 	if len(s.Probes) == 0 {
 		return errors.New("请至少保留一个 HTTPS 检测网址")
@@ -149,6 +151,9 @@ func syncDevice(c Config) error {
 	}
 	current, err := iface.Addrs()
 	if err != nil {
+		return err
+	}
+	if err := nft("flush set inet cnlink gateway4\nadd element inet cnlink gateway4 { " + addr(c.Settings.Subnet, 1) + " }"); err != nil {
 		return err
 	}
 	want := addr(c.Settings.Subnet, 1) + "/24"

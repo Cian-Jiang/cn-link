@@ -18,7 +18,12 @@ ARG TARGETPLATFORM
 RUN xx-apk add --no-cache gcc musl-dev
 RUN CGO_ENABLED=1 xx-go build -trimpath -o /cn-link . && xx-verify /cn-link
 
+FROM --platform=$BUILDPLATFORM alpine:3.23 AS geo
+COPY geo-download.sh /geo-download.sh
+RUN sh /geo-download.sh
+
 FROM alpine:3.23
+COPY --from=geo /geo /usr/share/cn-link/geo
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates iproute2 nftables
 WORKDIR /srv
 COPY --from=build /cn-link /usr/local/bin/cn-link

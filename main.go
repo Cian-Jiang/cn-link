@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -148,36 +149,62 @@ func (g *gateway) status() object {
 	for _, f := range c.Feeds {
 		nodes := []object{}
 		for _, n := range f.Nodes {
-			nodes = append(nodes, object{"ID": n.ID, "Name": n.Name, "Type": n.Proxy["type"], "UDP": n.Proxy["udp"], "Health": g.health[n.ID]})
+			nodes = append(nodes, object{
+				"ID": n.ID, "Name": n.display(), "Original": n.Name, "Provider": n.Provider,
+				"Type": n.Proxy["type"], "UDP": n.Proxy["udp"],
+				"Health": g.health[n.ID], "Checks": g.details(n.ID),
+			})
 		}
-		feeds = append(feeds, object{"ID": f.ID, "Name": f.Name, "Updated": f.Updated, "Local": f.local(), "Pending": len(f.Pending), "Next": f.nextUpdate(), "Hours": f.Hours, "Remaining": f.Remaining, "Expires": f.Expires, "Nodes": nodes, "Error": f.Error, "Fetching": g.fetching[f.ID]})
+		feeds = append(feeds, object{
+			"ID": f.ID, "Name": f.Name, "Local": f.local(), "Nodes": nodes,
+			"Updated": f.Updated, "Next": f.nextUpdate(), "Hours": f.Hours,
+			"Remaining": f.Remaining, "Expires": f.Expires, "Pending": len(f.Pending),
+			"Error": f.Error, "Fetching": g.fetching[f.ID],
+		})
 	}
-	return object{"WebAccess": webAccess(), "DefaultProbes": defaultProbes(), "Filters": append([]NodeFilter{}, c.Filters...), "Settings": c.Settings, "Peers": ps, "Feeds": feeds, "Order": append([]string{}, c.Order...), "Events": append([]Event{}, g.events...), "WireGuard": ok && g.wgOK, "Running": g.running, "Active": g.active, "Fault": g.fault, "Probing": g.probing}
+	return object{
+		"Geo": g.geo.info(), "UDPBlocked": g.udpBlocked,
+		"DefaultDNS": defaultDNS(), "DefaultProbes": defaultProbes(), "WebAccess": webAccess(),
+		"Settings": c.Settings, "Peers": ps, "Feeds": feeds,
+		"Filters":   append([]NodeFilter{}, c.Filters...),
+		"Order":     append([]string{}, c.Order...),
+		"Events":    append([]Event{}, g.events...),
+		"WireGuard": ok && g.wgOK, "Running": g.running, "Active": g.active, "Fault": g.fault,
+		"Probing": g.probing || g.bulkRunning || g.restoring,
+	}
 }
-func (g *gateway) measure(ids []string) error {
+
+func (g *gateway) measure(ids []string, rev uint64) error {
 	g.mu.Lock()
-	all := g.cfg.nodes()
-	targets, rev := g.cfg.Settings.Probes, g.revision
-	g.mu.Unlock()
-	if len(ids) == 0 {
-		return errors.New("请选择需要检测的节点")
+	if !g.running || g.revision != rev {
+		g.mu.Unlock()
+		return errInspectInterrupted
 	}
+	targets, path := g.cfg.Settings.Probes, g.diagnostic.path
+	generations := make(map[string]uint64, len(ids))
 	for _, id := range ids {
-		if _, ok := all[id]; !ok {
-			return errors.New("节点已变化")
-		}
+		generations[id] = g.delayGeneration(id)
 	}
-	results := testNodes(ids, targets)
+	g.mu.Unlock()
+	results := g.testNodes(ids, targets, rev)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.revision != rev {
-		return errors.New("节点配置已变化，请重新检测")
+	if !g.running || path != g.diagnostic.path || !slices.Equal(targets, g.cfg.Settings.Probes) {
+		return errInspectInterrupted
 	}
+	unknown := false
 	for id, r := range results {
-		h := g.health[id]
-		h.Delay = r.delay
-		h.Checked = now()
-		g.health[id] = h
+		if generations[id] != g.delayGeneration(id) {
+			continue
+		}
+		h := g.health[id].attempt(r.delay, r.known)
+		g.recordDelay(id, h)
+		if !r.known {
+			unknown = true
+		}
+	}
+	if unknown {
+		return errors.New("代理内核无法确认部分节点的连通性")
 	}
 	return nil
 }
@@ -346,13 +373,26 @@ func (s *server) api(w http.ResponseWriter, r *http.Request) {
 	case "upload":
 		err = s.upload(w, r)
 	case "feed":
-		err = s.g.refresh(Feed{ID: a.ID, Name: strings.TrimSpace(a.Name), URL: a.URL, Hours: a.Hours}, nil)
+		err = s.g.refresh(Feed{ID: a.ID, Name: strings.TrimSpace(a.Name), URL: a.URL, Hours: a.Hours, EditSchedule: a.EditSchedule}, nil)
 	case "config":
 		value, err = s.g.config(a.ID)
 	case "test-target":
 		value, err = s.g.testTarget(a.ID, a.URL)
 	case "test":
-		err = s.g.measure(a.Order)
+		var failed []string
+		value, failed, err = s.g.diagnostics(a.Order, a.Items)
+		if err == nil {
+			json.NewEncoder(w).Encode(object{"Value": value, "FailedItems": failed})
+			return
+		}
+	case "clear-results":
+		err = s.g.clearResults(a.Order, a.Items)
+	case "geo-check", "geo-update":
+		value, err = s.g.geoAction(op == "geo-update")
+	case "dns-test":
+		err = s.g.testDNS(a.URL)
+	case "dns-flush":
+		err = core("POST", "/cache/dns/flush", nil, nil)
 	case "exit":
 		value, err = s.g.exitIP()
 	case "components":

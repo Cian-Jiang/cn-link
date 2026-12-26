@@ -13,28 +13,56 @@ type Action struct {
 	Settings                     Settings
 	Order                        []string
 	Filter                       NodeFilter
+	Items                        []string
+	EditSchedule                 bool
 }
 
 func (g *gateway) install(c Config) error {
 	if !g.wgOK {
 		return errors.New("WireGuard 尚未就绪")
 	}
+	before, after := g.cfg.nodes(), c.nodes()
+	var invalid []string
+	for id, old := range before {
+		n, ok := after[id]
+		if !ok || !sameConnection(old, n) {
+			delete(c.Results, id)
+			invalid = append(invalid, id)
+		}
+	}
+	if !slices.Contains(c.Order, c.Last) {
+		c.Last = ""
+	}
+	g.beginCheckReload()
 	if err := loadCore(c); err != nil {
 		if oldErr := loadCore(g.cfg); oldErr != nil {
+			g.endCheckReload()
 			g.offline(oldErr)
 		} else {
+			g.endCheckReload()
 			g.active = reject
+			g.revision++
+			g.resetStreaks()
+			g.retained = nil
 			g.schedule()
 		}
 		return errors.New("代理内核未能应用配置，请检查网关状态")
 	}
+	g.endCheckReload()
 	if err := g.save(c); err != nil {
 		g.offline(err)
 		return err
 	}
 	g.revision++
 	g.active = reject
-	g.health = map[string]Health{}
+	for _, id := range invalid {
+		g.bumpNodeCheck(id)
+		delete(g.health, id)
+		delete(g.queue, id)
+		g.db.Exec("DELETE FROM timing WHERE id=?", id)
+	}
+	g.resetStreaks()
+	g.retained = nil
 	g.running = true
 	g.fault = ""
 	g.lastResult = time.Time{}
@@ -76,11 +104,95 @@ func candidateOrder(c Config, op string, ids []string) ([]string, error) {
 	}
 }
 
+func (g *gateway) resetStreaks() {
+	g.recovered = nil
+	for id, h := range g.health {
+		h.Success, h.Fail = 0, 0
+		if h.Checked != 0 && !h.Known {
+			h.State = "unknown"
+		} else {
+			h.State = ""
+		}
+		g.health[id] = h
+	}
+}
+
+// Selecting an exit does not require a latency test. Region authorization
+// still applies, and an unsuccessful selection leaves the old route intact.
+func (g *gateway) use(id string) error {
+	g.mu.Lock()
+	if !slices.Contains(g.cfg.Order, id) {
+		g.mu.Unlock()
+		return errors.New("请先加入候选")
+	}
+	if !g.running {
+		g.mu.Unlock()
+		return errors.New("网关尚未就绪")
+	}
+	g.revision++
+	rev := g.revision
+	g.selecting++
+	g.mu.Unlock()
+	ok := g.prepare(id, rev)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.selecting--
+	if g.wake {
+		g.wake = false
+		g.schedule()
+	}
+	if g.revision != rev || !g.running {
+		return errors.New("网关或配置已变化，请重试")
+	}
+	if !ok || !g.permitted(id) {
+		return errors.New("该节点没有有效的中国大陆出口，请先检测")
+	}
+	if err := g.applyExit(id, "手动选择出口"); err != nil {
+		g.offline(err)
+		return err
+	}
+	g.bumpConfirm()
+	g.lastProbe = clock()
+	g.lastRestore = g.lastProbe
+	g.recovered = nil
+	g.enforce()
+	g.schedule()
+	return nil
+}
+
+func validateExitRetry(s Settings) error {
+	if s.UDPRetry < 0 {
+		return errors.New("UDP 重试次数无效")
+	}
+	if s.UDPRetryEvery < 0 || s.UDPRetryEvery > int64((1<<63-1)/time.Second) {
+		return errors.New("UDP 重试间隔无效")
+	}
+	if s.Mainland && s.UDPMode == "prefer" && s.OnUseUDP && s.UDPRetry >= 2 && s.UDPRetryEvery < 1 {
+		return errors.New("追加 UDP 重试时请填写有效间隔")
+	}
+	return nil
+}
+
 func (g *gateway) change(op string, a Action) error {
+	if op == "select" {
+		return g.use(a.ID)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	c := g.cfg.clone()
 	switch op {
+	case "alias":
+		for i, f := range c.Feeds {
+			for j, n := range f.Nodes {
+				if n.ID != a.ID {
+					continue
+				}
+				c.Feeds[i].Nodes = slices.Clone(f.Nodes)
+				c.Feeds[i].Nodes[j].Alias = strings.TrimSpace(a.Name)
+				return g.save(c)
+			}
+		}
+		return errors.New("节点已移除")
 	case "save-filter", "pause-filter", "resume-filter", "delete-filter":
 		return g.editFilter(c, op, a)
 	case "order", "add-candidates", "remove-candidates":
@@ -105,23 +217,10 @@ func (g *gateway) change(op string, a Action) error {
 				return err
 			}
 			g.revision++
-			if g.running && !stale(g.lastResult, c) {
-				if err := g.apply(g.batchTarget(false)); err != nil {
-					g.offline(err)
-					return err
-				}
-			}
-			g.schedule()
-		} else {
-			// A membership edit reloads the core. Retain displayed timings, but
-			// require fresh automatic checks before authorizing any traffic.
-			previous := g.health
-			if err := g.install(c); err != nil {
-				return err
-			}
-			for id, h := range previous {
-				g.health[id] = Health{Delay: h.Delay, Checked: h.Checked}
-			}
+			g.recovered = nil
+			g.lastRestore = time.Now()
+		} else if err := g.install(c); err != nil {
+			return err
 		}
 		g.event("已更新候选顺序")
 		return nil
@@ -146,6 +245,17 @@ func (g *gateway) change(op string, a Action) error {
 			c.Settings.Subnet = a.Settings.Subnet
 			c.Settings.Port = a.Settings.Port
 		} else {
+			a.Settings.Host, a.Settings.Port, a.Settings.Subnet = c.Settings.Host, c.Settings.Port, c.Settings.Subnet
+			c.Settings = a.Settings
+			if c.Settings.Mainland {
+				c.Settings.AllowDirect = false
+			}
+			if err := validateAutomation(c.Settings); err != nil {
+				return err
+			}
+			if err := validateDNS(c.Settings.DNS); err != nil {
+				return err
+			}
 			c.Settings.Probes = nil
 			for _, raw := range a.Settings.Probes {
 				target := strings.TrimSpace(raw)
@@ -153,9 +263,6 @@ func (g *gateway) change(op string, a Action) error {
 					c.Settings.Probes = append(c.Settings.Probes, target)
 				}
 			}
-			c.Settings.Interval = a.Settings.Interval
-			c.Settings.AllowDirect = a.Settings.AllowDirect
-			c.Settings.AllowICMP = a.Settings.AllowICMP
 		}
 		if err := validateSettings(c.Settings); err != nil {
 			return err
@@ -170,44 +277,50 @@ func (g *gateway) change(op string, a Action) error {
 				return errors.New("应用网段失败")
 			}
 		}
-		if c.Settings.AllowICMP != g.cfg.Settings.AllowICMP && g.wgOK {
-			if err := applyFirewall(c.Settings.AllowICMP); err != nil {
-				g.wgOK = false
+		strict := c.Settings.Mainland && !g.cfg.Settings.Mainland
+		reload := strict || c.Settings.AllowDirect != g.cfg.Settings.AllowDirect || !slices.Equal(c.Settings.DNS, g.cfg.Settings.DNS)
+		if strict || (g.cfg.Settings.AllowDirect && !c.Settings.AllowDirect) {
+			if err := gate(reject); err != nil {
 				g.offline(err)
-				return errors.New("应用 ICMP 防火墙规则失败")
 			}
-			if err := gate(g.active); err != nil {
-				g.wgOK = false
+			if err := g.save(c); err != nil {
 				g.offline(err)
-				return errors.New("恢复转发规则失败")
+				return err
 			}
+			g.running = false
+			g.active = reject
+			g.revision++
+			g.schedule()
 		}
-		if c.Settings.AllowDirect != g.cfg.Settings.AllowDirect || !slices.Equal(c.Settings.Probes, g.cfg.Settings.Probes) {
-			if g.cfg.Settings.AllowDirect && !c.Settings.AllowDirect {
-				// Persist revocation before retrying a failed controller. Never restore
-				// the old policy just because the core was down during the edit.
-				if err := gate(reject); err != nil {
-					g.offline(err)
-				}
-				if err := g.save(c); err != nil {
-					g.offline(err)
-					return err
-				}
-				g.running = false
-				g.revision++
-				g.active = reject
-				g.schedule()
-				if !g.wgOK {
-					return errors.New("已保存断网策略，等待网关恢复")
-				}
-			}
+		if reload {
 			if err := g.install(c); err != nil {
 				return err
 			}
-		} else if err := g.save(c); err != nil {
-			g.wgOK = false
-			g.offline(err)
-			return err
+		} else {
+			before := g.cfg.Settings
+			if err := g.save(c); err != nil {
+				g.offline(err)
+				return err
+			}
+			if op == "policy" {
+				g.revision++
+				if before.Monitor != c.Settings.Monitor || before.Bulk != c.Settings.Bulk || before.Failover != c.Settings.Failover || !slices.Equal(before.Probes, c.Settings.Probes) {
+					g.resetStreaks()
+					if g.active == direct {
+						if err := g.apply(reject); err != nil {
+							g.offline(err)
+							return err
+						}
+					}
+				}
+				if before.Restore != c.Settings.Restore {
+					g.recovered = nil
+					g.lastRestore = time.Now()
+				}
+				g.pruneCheckQueue()
+				g.enforce()
+				g.schedule()
+			}
 		}
 		g.event("已更新网关设置")
 		return nil

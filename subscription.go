@@ -222,7 +222,7 @@ func parseNodesDetailed(ctx context.Context, feed string, b []byte) ([]Node, int
 		totalSkipped += skipped
 		totalRenamed += renamed
 		for i := range nodes {
-			nodes[i].Name = name + " · " + nodes[i].Name
+			nodes[i].Provider = name
 		}
 		all = append(all, nodes...)
 	}
@@ -288,7 +288,7 @@ func importNodes(feed string, proxies []map[string]any) ([]Node, int, int) {
 		clean["name"] = id
 		clean["routing-mark"] = 7101
 		clean["ip-version"] = "ipv4"
-		nodes = append(nodes, Node{id, name, clean})
+		nodes = append(nodes, Node{ID: id, Name: name, Proxy: clean})
 	}
 	return nodes, skipped, renamed
 }
@@ -296,6 +296,10 @@ func urlSafeName(name string) string { return fmt.Sprintf("%x", name) }
 
 // YAML integers become float64 in JSON-backed snapshots after a restart.
 // Compare the actual core wire representation to avoid restarting healthy flows.
+func sameConnection(a, b Node) bool {
+	a.Name, b.Name, a.Alias, b.Alias, a.Provider, b.Provider = "", "", "", "", "", ""
+	return sameNodes([]Node{a}, []Node{b})
+}
 func sameNodes(a, b []Node) bool {
 	left, e1 := json.Marshal(a)
 	right, e2 := json.Marshal(b)
@@ -305,7 +309,7 @@ func sameNodes(a, b []Node) bool {
 // File sources persist their imported nodes, never the uploaded document.
 func (f Feed) local() bool { return f.URL == "" }
 func (f Feed) nextUpdate() int64 {
-	if f.local() {
+	if f.local() || f.Hours == 0 {
 		return 0
 	}
 	return f.Attempt + int64(f.Hours)*3600
@@ -315,26 +319,31 @@ func (g *gateway) checkFeeds() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, f := range g.cfg.Feeds {
-		if f.local() || g.fetching[f.ID] || now() < f.nextUpdate() {
+		if f.nextUpdate() == 0 || g.fetching[f.ID] || now() < f.nextUpdate() {
 			continue
 		}
-		go g.refresh(Feed{ID: f.ID}, nil)
+		go g.refreshFrom(Feed{ID: f.ID}, nil, true)
 	}
 }
 
 func (g *gateway) refresh(input Feed, content []byte) error {
+	return g.refreshFrom(input, content, false)
+}
+
+func (g *gateway) refreshFrom(input Feed, content []byte, auto bool) error {
 	id := input.ID
 	g.mu.Lock()
 	f := Feed{ID: id}
+	index := -1
 	if id == "" {
 		f.ID = token(8)
 	} else {
-		i := slices.IndexFunc(g.cfg.Feeds, func(x Feed) bool { return x.ID == id })
-		if i < 0 {
+		index = slices.IndexFunc(g.cfg.Feeds, func(x Feed) bool { return x.ID == id })
+		if index < 0 {
 			g.mu.Unlock()
 			return errors.New("订阅已删除")
 		}
-		f = g.cfg.Feeds[i]
+		f = g.cfg.Feeds[index]
 		if f.local() != (content != nil) {
 			g.mu.Unlock()
 			return errors.New("来源类型不匹配，请为文件重新上传，或为在线订阅更新链接")
@@ -351,16 +360,22 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 		if input.URL != "" {
 			f.URL = strings.TrimSpace(input.URL)
 		}
-		if input.Hours != 0 {
+		if input.Hours != 0 || input.EditSchedule {
 			f.Hours = input.Hours
 		}
 		u, err := publicURL(f.URL)
-		if err != nil || f.Hours < 1 || f.Hours > 720 {
+		if err != nil || f.Hours < 0 || f.Hours > 720 {
 			g.mu.Unlock()
-			return errors.New("请输入 HTTPS 订阅地址和 1–720 小时更新周期")
+			return errors.New("请填写 HTTPS 地址和 0–720 小时周期，0 表示手动更新")
 		}
 		if f.Name == "" {
 			f.Name = u.Hostname()
+		}
+		if index >= 0 && input.EditSchedule && f.URL == g.cfg.Feeds[index].URL {
+			defer g.mu.Unlock()
+			c := g.cfg.clone()
+			c.Feeds[index] = f
+			return g.save(c)
 		}
 	}
 	g.fetching[f.ID] = true
@@ -374,11 +389,21 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 	if id != "" && idx < 0 {
 		return errors.New("该来源已被删除，忽略导入结果")
 	}
+	prevErr := ""
+	var prevNodes []Node
+	if idx >= 0 {
+		prevErr = g.cfg.Feeds[idx].Error
+		prevNodes = g.cfg.Feeds[idx].Nodes
+	}
 	if err == nil {
 		if idx < 0 {
 			c.Feeds = append(c.Feeds, updated)
 		} else {
 			// Use the latest saved queue, not the snapshot from before the download.
+			previous := c.nodes()
+			for j, n := range updated.Nodes {
+				updated.Nodes[j].Alias = previous[n.ID].Alias
+			}
 			updated.Pending = c.Feeds[idx].Pending
 			c.Feeds[idx] = updated
 		}
@@ -403,8 +428,10 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 				newFeed.Pending = slices.DeleteFunc(slices.Clone(newFeed.Pending), func(p pendingNode) bool { _, ok := available[p.ID]; return !ok })
 				newFeed.Pending = append(newFeed.Pending, pending...)
 			}
+			previous := g.cfg.nodes()
 			err = g.install(c)
 			if err == nil {
+				g.queueChanged(previous, updated.Nodes)
 				if len(added) > 0 {
 					g.event(fmt.Sprintf("筛选匹配 · %s · 已追加 %d 个候选", f.Name, len(added)))
 				}
@@ -423,9 +450,12 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 				return e
 			}
 		}
-		g.event("订阅更新失败 · " + f.Name)
+		if !auto || prevErr != err.Error() {
+			g.event("订阅更新失败 · " + f.Name)
+		}
 		return err
 	}
+	contentChanged := idx < 0 || !sameNodes(prevNodes, updated.Nodes)
 	action := "订阅已更新"
 	if f.local() {
 		action = "文件已导入"
@@ -441,6 +471,8 @@ func (g *gateway) refresh(input Feed, content []byte) error {
 	if len(notes) > 0 {
 		summary += "（" + strings.Join(notes, "，") + "）"
 	}
-	g.event(summary)
+	if !auto || contentChanged || prevErr != "" {
+		g.event(summary)
+	}
 	return nil
 }

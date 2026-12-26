@@ -74,6 +74,7 @@ export function ProbeTargets({ s }: { s: State }) {
               {f.Nodes.map((n) => (
                 <option key={n.ID} value={n.ID}>
                   {n.Name}
+                  {n.Provider && " · " + n.Provider}
                   {s.Active === n.ID ? " · 当前出口" : ""}
                 </option>
               ))}

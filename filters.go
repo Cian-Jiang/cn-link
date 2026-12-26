@@ -10,13 +10,13 @@ import (
 // Saved filters use the same criteria as the node list. Sort order is a view
 // preference only, never an instruction to reprioritize existing candidates.
 type NodeFilter struct {
-	ID, Name, Query, Exclude, Feed, Membership, Result string
-	Max                                                int
-	Paused                                             bool
+	ID, Name, Query, Exclude, Feed, Membership, Result, Protocol, Region, UDP, Status, Provider string
+	Max                                                                                         int
+	Paused                                                                                      bool
 }
 
 // Commas separate alternatives. Spaces within one alternative require
-// all terms, e.g. "上海 ss、广州 ss". Exclusions always veto this rule.
+// all terms, e.g. "上海 电信、广州 电信". Exclusions always veto this rule.
 func alternatives(raw string) []string {
 	return strings.FieldsFunc(raw, func(c rune) bool { return strings.ContainsRune("、,，;；", c) })
 }
@@ -41,7 +41,13 @@ func (r NodeFilter) matchesSource(f Feed, n Node) bool {
 	if r.Paused || r.Membership == "in" || (r.Feed != "" && r.Feed != f.ID) {
 		return false
 	}
-	text := strings.ToLower(n.Name + " " + f.Name + " " + fmt.Sprint(n.Proxy["type"]))
+	if r.Protocol != "" && r.Protocol != n.Proxy["type"] {
+		return false
+	}
+	if r.Provider != "" && r.Provider != n.Provider {
+		return false
+	}
+	text := strings.ToLower(n.Name + " " + n.Alias)
 	for _, group := range alternatives(strings.ToLower(r.Exclude)) {
 		for _, word := range strings.Fields(group) {
 			if strings.Contains(text, word) {
@@ -63,15 +69,55 @@ func (r NodeFilter) matchesSource(f Feed, n Node) bool {
 	return !anyGroup
 }
 
-func (r NodeFilter) needsProbe() bool { return r.Max > 0 || r.Result == "ok" || r.Result == "failed" }
+func (r NodeFilter) needsDelay() bool { return r.Max > 0 || r.Result == "ok" || r.Result == "failed" }
 func (r NodeFilter) matchesSample(m sample) bool {
-	if !m.known {
+	return r.matchesHealth(Health{Checked: 1, Delay: m.delay, Known: m.known})
+}
+func (r NodeFilter) matchesHealth(h Health) bool {
+	if h.Checked == 0 || !h.Known {
 		return false
 	}
 	if r.Result == "failed" {
-		return m.delay == 0
+		return h.Delay == 0
 	}
-	return m.delay > 0 && (r.Max == 0 || m.delay <= r.Max)
+	return h.Delay > 0 && (r.Max == 0 || h.Delay <= r.Max)
+}
+
+// A new node may already match "untested" or advertise no UDP support.
+// Missing evidence keeps the rule pending without implicitly starting a probe.
+func (r NodeFilter) evaluate(n Node, h Health, tcp, udp Detail) (match, wait bool) {
+	if r.Result == "untested" && h.Checked != 0 {
+		return false, false
+	}
+	if r.needsDelay() {
+		if h.Checked == 0 || !h.Known {
+			wait = true
+		} else if !r.matchesHealth(h) {
+			return false, false
+		}
+	}
+	if r.Status != "" && r.Status != tcp.Status {
+		if tcp.Attempt == 0 || (tcp.IP == "" && r.Status == "valid") {
+			wait = true
+		} else {
+			return false, false
+		}
+	}
+	if r.Region != "" {
+		if !tcp.Valid || tcp.Code == "" {
+			wait = true
+		} else if !strings.Contains(strings.ToLower(tcp.Code+" "+tcp.Region), strings.ToLower(r.Region)) {
+			return false, false
+		}
+	}
+	if r.UDP != "" && r.UDP != udpStatus(n, udp) {
+		if r.UDP == "yes" && udpStatus(n, udp) == "unknown" {
+			wait = true
+		} else {
+			return false, false
+		}
+	}
+	return !wait, wait
 }
 
 func (g *gateway) editFilter(c Config, op string, a Action) error {
@@ -79,6 +125,8 @@ func (g *gateway) editFilter(c Config, op string, a Action) error {
 	case "save-filter":
 		r := a.Filter
 		r.Name = strings.TrimSpace(r.Name)
+		r.Region = strings.TrimSpace(r.Region)
+		r.Provider = strings.TrimSpace(r.Provider)
 		index := -1
 		if r.ID != "" {
 			index = slices.IndexFunc(c.Filters, func(old NodeFilter) bool { return old.ID == r.ID })
@@ -92,7 +140,9 @@ func (g *gateway) editFilter(c Config, op string, a Action) error {
 		if r.Feed != "" && !slices.ContainsFunc(c.Feeds, func(f Feed) bool { return f.ID == r.Feed }) {
 			return errors.New("订阅来源已删除，请重新选择")
 		}
-		if !slices.Contains([]string{"", "in", "out"}, r.Membership) || !slices.Contains([]string{"", "ok", "failed", "untested"}, r.Result) || r.Max < 0 {
+		if !slices.Contains([]string{"", "in", "out"}, r.Membership) || !slices.Contains([]string{"", "ok", "failed", "untested"}, r.Result) ||
+			!slices.Contains([]string{"", "yes", "no", "unknown"}, r.UDP) ||
+			!slices.Contains([]string{"", "valid", "failed", "untested", "expired"}, r.Status) || r.Max < 0 {
 			return errors.New("筛选条件无效")
 		}
 		if r.Max > 0 && (r.Result == "untested" || r.Result == "failed") {
@@ -155,12 +205,15 @@ func additions(old, updated Feed, rules []NodeFilter) (add []string, pending []p
 			if !r.matchesSource(updated, n) {
 				continue
 			}
-			if !r.needsProbe() {
+			match, wait := r.evaluate(n, Health{}, Detail{Status: "untested"}, Detail{})
+			if match {
 				add = append(add, n.ID)
 				tests = nil
 				break
 			}
-			tests = append(tests, r.ID)
+			if wait {
+				tests = append(tests, r.ID)
+			}
 		}
 		if len(tests) > 0 {
 			pending = append(pending, pendingNode{ID: n.ID, Rules: tests})
@@ -169,91 +222,68 @@ func additions(old, updated Feed, rules []NodeFilter) (add []string, pending []p
 	return
 }
 
-// Pending IDs are stored with the new subscription, so a restart during a
-// measurement cannot silently lose a matching addition.
-func (g *gateway) checkPending() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !g.running || g.checkingFilters {
-		return
-	}
-	for _, f := range g.cfg.Feeds {
-		if len(f.Pending) == 0 {
-			continue
-		}
-		g.checkingFilters = true
-		ids := make([]string, 0, len(f.Pending))
-		for _, p := range f.Pending {
-			ids = append(ids, p.ID)
-		}
-		go g.measurePending(f.ID, ids, g.cfg.Settings.Probes, g.revision)
-		return
-	}
-}
-
-func (g *gateway) measurePending(feed string, ids []string, targets []string, revision uint64) {
-	results := testNodes(ids, targets)
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	defer func() { g.checkingFilters = false }()
-	if g.revision != revision || !g.running {
-		return
-	}
+// A pending rule only consumes evidence already collected by the user or by an enabled job.
+func (g *gateway) resolvePending() error {
 	c := g.cfg.clone()
-	i := slices.IndexFunc(c.Feeds, func(f Feed) bool { return f.ID == feed })
-	if i < 0 {
-		return
-	}
-	f := &c.Feeds[i]
+	changed := false
 	nodes := c.nodes()
-	var add []string
-	var retry []pendingNode
-	for _, p := range f.Pending {
-		id := p.ID
-		n, exists := nodes[id]
-		if !exists || slices.Contains(c.Order, id) {
-			continue
-		}
-		m, measured := results[id]
-		if !measured {
-			retry = append(retry, p)
-			continue
-		}
-		for _, r := range c.Filters {
-			if !slices.Contains(p.Rules, r.ID) || !r.matchesSource(*f, n) || !r.needsProbe() {
+	for i, f := range c.Feeds {
+		var waiting []pendingNode
+		for _, p := range f.Pending {
+			n, ok := nodes[p.ID]
+			if !ok || slices.Contains(c.Order, p.ID) {
+				changed = true
 				continue
 			}
-			if !m.known {
-				retry = append(retry, p)
-				break
+			var remaining []string
+			add := false
+			d := g.details(n.ID)
+			for _, r := range c.Filters {
+				if !slices.Contains(p.Rules, r.ID) || !r.matchesSource(f, n) {
+					continue
+				}
+				match, wait := r.evaluate(n, g.health[n.ID], d[tcpCheck], d[udpCheck])
+				if match {
+					add = true
+					break
+				}
+				if wait {
+					remaining = append(remaining, r.ID)
+				}
 			}
-			if r.matchesSample(m) {
-				add = append(add, id)
-				break
+			if add {
+				c.Order = append(c.Order, n.ID)
+				changed = true
+			} else if len(remaining) > 0 {
+				if len(remaining) != len(p.Rules) {
+					changed = true
+				}
+				waiting = append(waiting, pendingNode{ID: p.ID, Rules: remaining})
+			} else {
+				changed = true
 			}
 		}
+		c.Feeds[i].Pending = waiting
 	}
-	if len(retry) == len(f.Pending) {
-		return
+	if !changed {
+		return nil
 	}
-	f.Pending = retry
-	if len(add) > 0 {
-		c.Order = append(c.Order, add...)
+	if count := len(c.Order) - len(g.cfg.Order); count > 0 {
 		if err := g.install(c); err != nil {
-			g.event("自动加入未生效，稍后重试")
-			return
+			return err
 		}
-		g.event(fmt.Sprintf("测速匹配 · %s · 已追加 %d 个候选", f.Name, len(add)))
-	} else if err := g.save(c); err != nil {
-		return
+		g.event(fmt.Sprintf("检测匹配 · 已追加 %d 个候选", count))
+		return nil
 	}
-	for id, r := range results {
-		if !r.known {
-			continue
-		}
-		h := g.health[id]
-		h.Delay = r.delay
-		h.Checked = now()
-		g.health[id] = h
+	return g.save(c)
+}
+
+func udpStatus(n Node, d Detail) string {
+	if n.Proxy["type"] == "http" || n.Proxy["udp"] == false {
+		return "no"
 	}
+	if d.Valid {
+		return "yes"
+	}
+	return "unknown"
 }

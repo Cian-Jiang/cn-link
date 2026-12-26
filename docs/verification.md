@@ -80,3 +80,63 @@ Go 专项测试覆盖默认值、网址校验、保存、按顺序回退、全�
 ## 在网页更改管理入口
 
 使用隔离的 Compose 环境，经浏览器预览并提交新入口，核对 SHA-256 指纹展示。将测试 HTTPS 映射限定到本机，用原密码通过新地址登录，确认保留修改。更改公网端口后故意不登录，核对旧 HTTPS 入口恢复。关闭公网后核对本机登录。另模拟端口占用，确认旧端口和原密码仍能登录。测试助手将等待时间缩短至 12 秒，正式逻辑为 180 秒。此验证没有对外开放管理端口。
+
+## 节点管理与出口策略 · 本地开发验收
+
+按[分批任务与验收标准](exit-policy.md)记录。本轮基于 `b64a93a` 之后的工作区，尚未发布。使用隔离 Docker 网络、Mihomo v1.19.36、两条模拟 SOCKS5 线路、测试证书与受控应答。示例 IP 为模拟返回值，地区由真实 DB-IP Lite 2026-12 离线查询。没有使用真实订阅、家庭路由器或公网 VPS。
+
+| 批次 | 已观察到的结果 | 仍需核对 |
+| --- | --- | --- |
+| 1 · R01–02 | 名称、来源、协议分开匹配的定向测试通过。给活动节点改名后 TCP 结果保留。 | 未在真实订阅上改名或更新 |
+| 2 · R03–05 | 关闭自动检测后无需测速即可使用，手动改选后两容器一起重启恢复该选择。 | 真实节点的恢复速度 |
+| 3 · R06–08 | 镜像含 City 和 ASN 两份免费库。两节点分别返回 223.5.5.5 和 8.8.8.8，识别为 CN 和 US，检测备用未改变业务选择。重启保留记录。 | 实际下载新版本并替换成功的路径 |
+| 4 · R09–11 | STUN 和仅 HTTP/3 的请求经模拟节点成功返回。大陆限制拒绝已知境外，关闭补测后无证据保持阻断，重新开启补测后恢复。UDP 未知时默认阻断、优先切换但无合格节点时阻断、允许未知时放行。 | 真实服务和真实节点的路径 |
+| 5 · R12–14 | 防火墙规则在隔离容器加载，单项 DoH 测试成功，开启清理后手动切换成功。 | 未用厂商设备核对，未测试 DoT 在线服务 |
+
+隔离配置未设置 Compose 的依赖重启联动。只重启网关容器时，Mihomo 留在旧网络命名空间，网关保持阻断。重启配套的 Mihomo 后恢复。正式维护时应一并重建共享网络的两个服务。
+
+合并检查中，24 项相关 Go 测试通过，包含调度与回切、应急直连的授权条件、仅清业务 UDP、代理配置、筛选与分项历史、订阅周期和 DNS 输入。前端生产构建通过，有 Lucide 的 `use client` 打包提示。浏览器加载本地构建，通过隔离服务的管理 API 验证按订阅原名搜索、排除订阅名、保存别名、调整与保存策略。390 像素下概览、节点、设置以及 1360 像素下节点和设置没有整页横向溢出。
+
+隔离网络将连通性和回切周期缩短到 2 秒以观察行为。正常时仅当前节点产生测速记录。第一次失败保持原选择，第二次失败切到备用。关闭自动回切后，开启批量检测会更新两条线路的延迟，但不改变选择或 TCP 地区的检测时间。重新开启回切后恢复首选。
+
+DB-IP Lite 2026-12 把模拟返回值 `119.29.29.29` 识别为 SG，严格模式没有选择它。该结果只能说明这版数据库的判断，不能据此确认物理位置。管理侧应将国家码、检测时间和版本一起核对。
+
+
+最终合并后的本地 Docker 镜像通过以下隔离场景。第一轮用于核对接口的模拟配置没有对公网开放，测试完成后清理独立容器和数据卷。
+
+- 使用 223.5.5.5 和 223.6.6.6 两个模拟国内出口。UDP 未知时，三种策略分别保留 TCP 并阻断业务 UDP、切换到已确认的备用节点、允许未知。备用节点后来明确返回美国 IP，网关撤销该出口并恢复合格节点。
+- 让主备两个 IP 服务同时查询失败。返回结果只把 TCP 列为失败项，原 IP 与成功时间未变。缩短有效期且关闭补测后，过期结果不能继续放行，也没有额外查询。重新开启使用前补测后恢复。
+- 让数据库下载站不可达，原数据库仍可查询。独立测试 DoH 以及手动清理 DNS 缓存成功。
+- 另一个 Linux 容器通过导出的密钥和地址接入 WireGuard，仅路由测试地址。隧道网关回显正常，公网测试地址不回显。客户端 TCP 和 UDP 都经受控代理。限制业务 UDP 后，旧 TCP 长连接仍能双向收发，新 TCP 连接可用，业务 UDP 不通。恢复允许未知后 UDP 可用。限制业务 UDP 时，隧道 DNS 地址 `198.18.0.2` 仍能经指定模拟解析服务返回预期记录。
+- 定时检查缩短为 2 秒的场景在合并镜像再次通过。未验证其他 CPU 架构、真实公网检测服务质量、真实播放、生产部署或家庭侧断线保护。
+
+## 出口策略审查修复台账
+
+2026-12-26 建表。以下各行只跟踪独立审查后的增量修复。任务、验收编号、操作和预期见[执行计划](exit-repair-plan.md)。开发与验收分列更新。填写实际负责人、用例名或操作、观察结果及缺口。只验证部分场景时列出已通过与未验证的编号。
+
+本轮在独立 Compose 项目 `cnlink-repair` 中验证，管理口仅绑定 `127.0.0.1:18080`。使用临时管理员密码和本地模拟订阅文件。没有读取真实订阅，也没有改动已有的 `cnlink-local` 预览。Go 测试在本机执行。假 nft 只能核对规则调用和连接清理，不能证明 UDP 包已被阻断。
+
+| 任务 | 负责人 / 分工 | 开发状态 | 验收范围 | 实际结果与证据 | 剩余问题 |
+|---|---|---|---|---|---|
+| Q4 A 检测结果适用性与旧连接撤权 | 1A、1B；主 agent 复核 | 已完成 | 4a–4c | 主 agent 重跑 `TestInspectKeepsResultAfterReorder`、`TestInspectKeepsResultAfterManualSelect`、`TestInspectRejectsStaleWrites`、`TestInspectHistorySurvivesHarmlessChanges`、`TestInspectDropsResultAfterCoreReload`，均通过。重排或手选后仍保存适用结果；清除、参数变化和内核重载作废旧请求。 | 4a 的真实长连接清理未在隔离流量中观察。4c 的移出再加入只核到历史保留。 |
+| Q5.1 A 有效期与定期检测提示 | 2E；主 agent 页面核对 | 已完成 | §4.1 Q5.1 | 隔离页面：TCP 有效期 24 小时、定时仍关，出现“采用建议：每 6 小时仅当前节点”。点击后只打开 TCP 定时，UDP/QUIC 仍关。只保存有效期时后端读回 `Plans[0].Enabled=false`、`Lifetime=86400`。 | 未再单独做“切回永久”页面保存。 |
+| Q5.2 A 分项补测与限制 | 1B、1A、2E；主 agent 复核 | 已完成 | §4.1 Q5.2、5a–5b、5h–5l | 默认读回 `OnUse=true`、`OnUseUDP=true`、`OnUseQUIC=false`。保存 TCP 补测关后，重启仍为 false。`TestUDPExpiryConfirmAndRetry`、`TestUDPPolicySwitchClearAndManual` 覆盖 5a–5b、5h–5l 的后端路径。 | 到期顺序已修复，见下方发布前复核。未做真实业务 UDP 流量观察。5k 的请求合并以后端替身计数为主。 |
+| Q5.3 C 当前 UDP 重试与备用选择 | 1B、1A、2E；主 agent 复核 | 已完成 | §4.1 Q5.3、5c–5g、5m | 页面次数框读回 0，并写明“0 或 1 都只补测一次”。保存 0 后重启仍为 0。上述 UDP 测试覆盖 0/1/2 次、等待期间不抢切、旧回调失效。页面手选无大陆证据的节点后提示原因，仍可进入设置页。 | 5m 未在 UDP 重试等待的真实间隔中改选。未观察真实流量。 |
+| Q6 A 重启与重载恢复选择 | 1B；主 agent 复核 | 已完成 | 6a–6d | 主 agent 重跑 `TestRestoreLastAfterReload`、`TestFailoverAndRestoreRules`、`TestLastDoesNotBypassPolicy`、`TestScheduledFailover`，均通过。6a 第二轮把监测时间拨到期，没有每轮清零。 | 6a 的内核重载用状态模拟，未在真实 Mihomo 重载后复测。 |
+| Q7 A 未完成检测与待判定规则 | 1A、1B、2E；主 agent 复核 | 已完成 | 7a–7c | 主 agent 重跑 `TestQueueContinuesAfterReorder`、`TestQueueCancelsOnlyMissingSources`、`TestQueuePausesAfterThreeMisses`，均通过。页面停止按钮变为“当前批次结束后停止”。本次 4 个节点的延迟检测属于同一批，停止后该批仍完成，显示“已检测 4 / 4 项”。 | 7a 的候选追加依赖 install，本机单测环境缺 `cn-tun`。未用超过一批的节点列表观察停止后不再发下一批。 |
+| Q8 B 提供方独立筛选 | 2D、2E；主 agent 复核 | 已完成 | 8a–8c | 单测 `TestProviderFilterIndependentOfName`、`TestProviderIdentityAliasAndDirectImport`、`TestSavedProviderFilterReloadAndAppend`、`TestSubscriptionSkipDedupAndMergeProviders` 通过。隔离环境导入“上海来源”：名称搜“上海”为 0/4，搜“东京”为 2/4，排除“上海”仍为 4/4，提供方“上海专线”为 2/4。保存提供方筛选后重开仍在。重新上传后只追加“东京 02”，原候选顺序保留。 | 无 |
+| Q9 A DoH 测试对齐实际请求 | 1C；主 agent 复核 | 已完成 | 9a–9b | 主 agent 重跑 `TestDoHGetMatchesMihomo`、`TestDoHFailuresStayOnProxy`，均通过。受控服务只接受 GET `dns=`。 | 未走真实 Mihomo 节点做单项 DoH 测试。 |
+| Q10 A 本次未知与历史测速 | 1B、2D、2E；主 agent 复核 | 已完成 | 10a–10c | `TestHealthUnknownKeepsHistory`、`TestHealthRestartUnknown`、`TestUnknownDoesNotAuthorizeOrRecover`、`TestFilterUnknownHealthWaits`、`TestClearDelayWipesHealthHistory` 通过。隔离库写入未知尝试和上次 35 ms 后，页面显示“未知”、原因和“上次 35 ms”。筛选“检测通过”“未通过”和延迟上限 100 均为 0/4。 | 10c 的页面清除未再点一次。未用真实控制器制造未知。 |
+| Q11 A 状态变化和事件去重 | 2D、1A、1B；主 agent 复核 | 已完成 | 11a–11b | `TestAutoRefreshEventsAndSchedule`、`TestLocalRegionRejudgeEvents`、`TestExitChangeEvents`、`TestInspectOverseasWritesExclusionOnce` 通过。连续自动成功不重复记事件；检测写成境外后只记一次排除。 | 内容真实变化的成功事件依赖 install，单测环境未跑通该路径。 |
+| Q12 B 强制 HTTP/3 主备逻辑 | 1C；主 agent 复核 | 已完成 | 12a 受控验证 | 主 agent 重跑 `TestQUICPrimaryBackup` 通过。主成功时备用 0 次；主失败后取备用 IP；双失败保留历史。 | 无 |
+| Q12 B 第二个免费服务实测 | 1C；主 agent 复核 | 已完成 | 12b 真实服务 | 2026-12-26 重跑 `TestQUICBackupLiveHTTP3`：端点 `https://ipv4.icanhazip.com/`，`proto=HTTP/3.0`，返回有效公网 IPv4，向目标 443 端口发送 7 个 UDP 包，经本机隔离 SOCKS UDP 中继。来源见 Cloudflare 与原作者对 icanhazip 的公开说明。 | 未再经真实代理节点复测。 |
+| 集成验收与文档核对 | 主 agent | 已完成 | §7，联验 4a/5h、5m、7b–7c、10a 的跨模块行为 | 全量 `go test .` 通过。前端 `npm run build` 通过。已按实装更新需求、技术方案、使用说明和排障说明。建议默认值：UDP 总次数 1，间隔 30 秒；建议周期为有效期的四分之一，至少 1 秒。 | 真实流量、真实节点和家庭设备仍未验证。后续修复见下方发布前复核。 |
+| 独立只读审查并向用户汇报 | 新审查员、主 agent | 已完成 | §7 审查提示词 | 独立审查对照完整工作区后回报：1 项 P1，到期后可能先补测再限制；3 项 P2，旧重试回调可能清掉新等待、改小次数后仍按旧上限、有效结果在最近失败后被标成 failed。主 agent 已对照代码核实这 4 项。审查未改文件。 | 复核结果见下文。页面、真实流量、真实节点和缺 `cn-tun` 的 install 路径仍有验收缺口。 |
+
+
+## 发布前复核
+
+- 已修复审查记录的四项问题。先撤销过期授权，再进行补测。UDP 重试复用调度循环，按已完成次数和最新设置计算下一次尝试。有效或过期的历史与最近一次查询错误分开显示。
+- 修复同时开启监测和 UDP 优先切换时重复加锁的问题。移除每轮全表读取、单项检测时的全量地区重算、重复校验及全局任务状态表。检测任务按来源和协议合并，清除或参数变化后不写回旧结果。
+- 定向回归覆盖 TestExpiryBlocksBeforeRemoteQuery、TestUDPPreferDuringMonitor、TestUDPAttemptBudgetTracksLiveSettings、TestStrictNoImplicitBatchOrBusyRetries 以及检测、队列、恢复、筛选、DoH 和 HTTP/3 主备路径。前端生产构建通过。以上为受控验证，本次没有在家庭设备和真实订阅上测试。
+- 在线 HTTP/3 验证仅在主动设置 `CN_LINK_LIVE_QUIC=1` 后运行 TestQUICBackupLiveHTTP3。只查实际配置的备用端点，不记录返回的公网 IP。此前的实测范围见 12b。

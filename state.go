@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/sync/singleflight"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
@@ -24,10 +26,27 @@ func defaultProbes() []string {
 }
 
 type Settings struct {
-	Host, Subnet           string
-	Probes                 []string
-	Port, Interval         int
-	AllowDirect, AllowICMP bool
+	Host, Subnet                                  string
+	Probes                                        []string
+	Port, Interval                                int
+	AllowDirect, Monitor, Failover, Restore, Bulk bool
+	RestoreEvery, BulkEvery, GeoEvery             int64
+	GeoAuto, Mainland, OnUse, CloseOld            bool
+	OnUseUDP, OnUseQUIC                           bool
+	UDPRetry                                      int
+	UDPRetryEvery                                 int64
+	UDPMode                                       string
+	DNS                                           []string
+	Plans                                         [3]Plan
+	OnAdd, OnChange                               [4]bool
+}
+
+func defaults() Settings {
+	s := Settings{Subnet: "10.77.0.0/24", Port: 51820, Interval: 30, Probes: defaultProbes(), Monitor: true, Failover: true, Restore: true, RestoreEvery: 300, BulkEvery: 21600, GeoEvery: 2592000, OnUse: true, OnUseUDP: true, UDPRetry: 1, UDPRetryEvery: 30, UDPMode: "block", DNS: defaultDNS()}
+	for i := range s.Plans {
+		s.Plans[i] = Plan{Every: 86400, Scope: "active"}
+	}
+	return s
 }
 
 type Peer struct {
@@ -37,13 +56,21 @@ type Peer struct {
 }
 
 type Node struct {
-	ID, Name string
-	Proxy    map[string]any
+	ID, Name, Alias, Provider string
+	Proxy                     map[string]any
+}
+
+func (n Node) display() string {
+	if n.Alias != "" {
+		return n.Alias
+	}
+	return n.Name
 }
 
 type Feed struct {
 	ID, Name, URL, Error                 string
 	Hours                                int
+	EditSchedule                         bool `json:"-"`
 	Updated, Attempt, Expires, Remaining int64
 	Nodes                                []Node
 	Pending                              []pendingNode
@@ -51,6 +78,8 @@ type Feed struct {
 
 type Config struct {
 	Settings          Settings
+	Results           map[string]Results
+	Last              string
 	ServerKey, Secret string
 	Password          []byte
 	Peers             []Peer
@@ -71,21 +100,44 @@ type gateway struct {
 	health                 map[string]Health
 	fetching               map[string]bool
 	running, probing, wgOK bool
-	checkingFilters        bool
+	queue                  map[string][4]uint8
+	diagnostic             checkBook
+	selecting              int
+	wake                   bool
+	restoring, bulkRunning bool
+	checks                 singleflight.Group
+	recovered              map[string]int
+	retained               map[string]bool
+	udpBlocked, inspecting bool
+	lastRestore, lastBulk  time.Time
+	lastPlans              [3]time.Time
+	inspectMu              sync.Mutex
+	geo                    geoStore
 	active, fault          string
 	revision               uint64
 	lastProbe, lastResult  time.Time
 	trigger                chan struct{}
+	pending                string
+	confirm                confirmState
 }
 
+type confirmState struct {
+	tcpID, quicID, udpID string
+	udpAttempts          int
+	udpLast              time.Time
+}
+
+var clock = time.Now
+
 func token(n int) string { b := make([]byte, n); rand.Read(b); return hex.EncodeToString(b) }
-func now() int64         { return time.Now().Unix() }
+func now() int64         { return clock().Unix() }
 func key() (string, error) {
 	k, err := wgtypes.GeneratePrivateKey()
 	return k.String(), err
 }
 func (c Config) clone() Config {
 	// Nested subscription snapshots are immutable. Replace whole slices on refresh.
+	c.Results = maps.Clone(c.Results)
 	c.Peers = slices.Clone(c.Peers)
 	c.Feeds = slices.Clone(c.Feeds)
 	c.Order = slices.Clone(c.Order)
@@ -107,11 +159,15 @@ func openGateway(path string) (*gateway, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	g := &gateway{db: db, health: map[string]Health{}, fetching: map[string]bool{}, trigger: make(chan struct{}, 1)}
-	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS events (at INTEGER, message TEXT)"); err != nil {
+	g := &gateway{lastBulk: time.Now(), db: db, health: map[string]Health{}, fetching: map[string]bool{}, trigger: make(chan struct{}, 1)}
+	if _, err = db.Exec("CREATE TABLE IF NOT EXISTS timing(id TEXT PRIMARY KEY, checked INTEGER, delay INTEGER); CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS events (at INTEGER, message TEXT)"); err != nil {
 		return nil, err
 	}
-	g.cfg.Settings.Probes = defaultProbes()
+	if err = ensureTiming(db); err != nil {
+		return nil, err
+	}
+	g.cfg.Settings = defaults()
+	g.cfg.Results = map[string]Results{}
 	var b []byte
 	err = db.QueryRow("SELECT data FROM config WHERE id=1").Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -134,7 +190,10 @@ func openGateway(path string) (*gateway, error) {
 				return nil, errors.New("WG_PORT 应为端口号")
 			}
 		}
-		c := Config{Settings: Settings{Host: os.Getenv("WG_HOST"), Subnet: "10.77.0.0/24", Port: port, Interval: 30, Probes: defaultProbes()}, ServerKey: k, Secret: token(32), Password: pass}
+		c := g.cfg
+		c.Settings.Host = os.Getenv("WG_HOST")
+		c.Settings.Port = port
+		c.ServerKey, c.Secret, c.Password = k, token(32), pass
 		if err = validateSettings(c.Settings); err != nil {
 			return nil, err
 		}
@@ -146,6 +205,13 @@ func openGateway(path string) (*gateway, error) {
 	} else if err = json.Unmarshal(b, &g.cfg); err != nil {
 		return nil, err
 	}
+	if g.cfg.Results == nil {
+		g.cfg.Results = map[string]Results{}
+	}
+	if err = g.loadTiming(); err != nil {
+		return nil, err
+	}
+	g.geo.open()
 	rows, err := db.Query("SELECT at,message FROM events ORDER BY rowid DESC LIMIT 60")
 	if err != nil {
 		return nil, err
@@ -191,6 +257,82 @@ func (g *gateway) schedule() {
 	default:
 	}
 }
+func ensureTiming(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(timing)")
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, col := range []struct{ name, decl string }{
+		{"known", "INTEGER"},
+		{"error", "TEXT"},
+		{"last_delay", "INTEGER"},
+		{"last_checked", "INTEGER"},
+	} {
+		if !cols[col.name] {
+			if _, err := db.Exec("ALTER TABLE timing ADD COLUMN " + col.name + " " + col.decl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *gateway) loadTiming() error {
+	rows, err := g.db.Query("SELECT id,checked,delay,known,error,last_delay,last_checked FROM timing")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var h Health
+		var known, lastDelay, lastChecked sql.NullInt64
+		var reason sql.NullString
+		if err := rows.Scan(&id, &h.Checked, &h.Delay, &known, &reason, &lastDelay, &lastChecked); err != nil {
+			return err
+		}
+		g.health[id] = restoreHealth(h, known, reason, lastDelay, lastChecked)
+	}
+	return rows.Err()
+}
+
+func restoreHealth(h Health, known sql.NullInt64, reason sql.NullString, lastDelay, lastChecked sql.NullInt64) Health {
+	if known.Valid {
+		h.Known = known.Int64 != 0
+		h.Error = reason.String
+		h.LastDelay = int(lastDelay.Int64)
+		h.LastChecked = lastChecked.Int64
+		if !h.Known {
+			h.Delay = 0
+			if h.State == "" {
+				h.State = "unknown"
+			}
+		}
+		return h
+	}
+	// Old rows stored only judged attempts.
+	if h.Checked != 0 {
+		h.Known = true
+		h.LastDelay = h.Delay
+		h.LastChecked = h.Checked
+	}
+	return h
+}
+
 func (c Config) label(id string) string {
 	switch id {
 	case "REJECT", "":
@@ -201,7 +343,7 @@ func (c Config) label(id string) string {
 	for _, f := range c.Feeds {
 		for _, n := range f.Nodes {
 			if n.ID == id {
-				return fmt.Sprintf("%s · %s", f.Name, n.Name)
+				return fmt.Sprintf("%s · %s", f.Name, n.display())
 			}
 		}
 	}

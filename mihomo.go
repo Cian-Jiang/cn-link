@@ -26,26 +26,33 @@ var secret string
 func coreConfig(c Config) ([]byte, error) {
 	proxies := []object{}
 	names := []string{reject}
+	checks := []string{reject}
+	servers := []string{}
+	for _, d := range c.Settings.DNS {
+		servers = append(servers, d+"#"+group)
+	}
 	for _, f := range c.Feeds {
 		for _, n := range f.Nodes {
 			proxies = append(proxies, n.Proxy)
+			checks = append(checks, n.ID)
 			if slices.Contains(c.Order, n.ID) {
 				names = append(names, n.ID)
 			}
 		}
 	}
-	if c.Settings.AllowDirect {
+	if c.Settings.AllowDirect && !c.Settings.Mainland {
 		proxies = append(proxies, object{"name": direct, "type": "direct", "routing-mark": 7102, "ip-version": "ipv4"})
 		names = append(names, direct)
 	}
 	return json.Marshal(object{
 		"mixed-port": 7890, "allow-lan": false, "ipv6": false, "mode": "rule", "log-level": "silent",
 		"external-controller": "127.0.0.1:9090", "secret": c.Secret, "profile": object{"store-selected": false},
-		"tun": object{"enable": true, "device": "cn-tun", "stack": "gvisor", "auto-route": false, "auto-detect-interface": false, "mtu": 1380, "dns-hijack": []string{"any:53", "tcp://any:53"}},
+		"listeners": []object{{"name": "local-check", "type": "mixed", "listen": "127.0.0.1", "port": 7891, "udp": true, "proxy": diagGroup}},
+		"tun":       object{"enable": true, "disable-icmp-forwarding": true, "device": "cn-tun", "stack": "gvisor", "auto-route": false, "auto-detect-interface": false, "mtu": 1380, "dns-hijack": []string{"any:53", "tcp://any:53"}},
 		"dns": object{"enable": true, "ipv6": false, "enhanced-mode": "redir-host",
-			"nameserver":              []string{"https://1.1.1.1/dns-query#" + group, "https://223.5.5.5/dns-query#" + group},
+			"nameserver":              servers,
 			"proxy-server-nameserver": []string{"https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query"}},
-		"proxies": proxies, "proxy-groups": []object{{"name": group, "type": "select", "proxies": names, "empty-fallback": reject}},
+		"proxies": proxies, "proxy-groups": []object{{"name": group, "type": "select", "proxies": names, "empty-fallback": reject}, {"name": diagGroup, "type": "select", "proxies": checks, "empty-fallback": reject}},
 		"rules": []string{"MATCH," + group, "MATCH,REJECT"},
 	})
 }
@@ -150,22 +157,114 @@ func (g *gateway) offline(err error) {
 	g.fault = "网关未就绪，正在重试"
 	g.revision++
 }
-func (g *gateway) apply(target string) error {
+
+// A route kept across earlier switches can lose its authorization later.
+func (g *gateway) revoked() (all, udp bool) {
+	for id, allowed := range g.retained {
+		if !g.permitted(id) {
+			return true, true
+		}
+		if allowed && !g.udpOK(id) {
+			udp = true
+		}
+	}
+	return false, udp
+}
+
+func closeBusinessUDP() error {
+	var snapshot struct {
+		Connections []struct {
+			ID       string
+			Metadata struct{ Network, Type, DestinationPort string }
+		}
+	}
+	if err := core("GET", "/connections", nil, &snapshot); err != nil {
+		return err
+	}
+	for _, conn := range snapshot.Connections {
+		m := conn.Metadata
+		if m.Type == "Tun" && m.Network == "udp" && m.DestinationPort != "53" {
+			if err := core("DELETE", "/connections/"+url.PathEscape(conn.ID), nil, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g *gateway) apply(target string) error { return g.applyExit(target, "出口切换") }
+func (g *gateway) applyExit(target, reason string) error {
 	prev := g.active
-	if target != prev {
+	blocked := !g.udpOK(target)
+	if !g.permitted(target) || (target == direct && stale(g.lastResult, g.cfg)) {
+		return errors.New("出口不符合当前策略")
+	}
+	closeOld, closeUDP := g.revoked()
+	switching := target != prev
+	closeOld = closeOld || switching && (g.cfg.Settings.CloseOld || target == reject || target == direct || prev == direct || !g.permitted(prev))
+	closeUDP = closeUDP || (!g.udpBlocked && (blocked || !g.udpOK(prev)))
+	if switching || closeOld || closeUDP {
 		if err := gate(reject); err != nil {
 			return err
 		}
-		if err := selectNode(target, target == reject || target == direct || prev == direct); err != nil {
-			return err
+		if switching || closeOld {
+			if err := selectNode(target, closeOld); err != nil {
+				return err
+			}
 		}
+		if closeOld {
+			g.retained = nil
+		} else {
+			if switching && prev != reject {
+				if g.retained == nil {
+					g.retained = map[string]bool{}
+				}
+				g.retained[prev] = !g.udpBlocked
+			}
+			if closeUDP {
+				if err := closeBusinessUDP(); err != nil {
+					return err
+				}
+				for id := range g.retained {
+					g.retained[id] = false
+				}
+			}
+		}
+		delete(g.retained, target)
 	}
-	if err := gate(target); err != nil {
+	if err := g.remember(target); err != nil {
+		return err
+	}
+	if err := forwardGate(target, blocked); err != nil {
 		return err
 	}
 	if target != prev {
-		g.event("出口切换 · " + g.cfg.label(prev) + " → " + g.cfg.label(target))
+		g.event(reason + " · " + g.cfg.label(prev) + " → " + g.cfg.label(target))
 		g.active = target
+		if prev == direct {
+			g.lastResult = time.Time{}
+		}
+		g.lastRestore = time.Now()
+		g.recovered = nil
+		if target != reject && target != direct {
+			h := g.health[target]
+			h.State, h.Fail, h.Success = "", 0, 0
+			if h.ok() {
+				h.State = "up"
+			}
+			g.health[target] = h
+		}
+	}
+	if blocked != g.udpBlocked {
+		g.udpBlocked = blocked
+		if blocked {
+			g.event("业务 UDP 已阻断，保留 TCP 和普通 DNS")
+		} else if target != reject {
+			g.event("已恢复业务 UDP")
+		}
+	}
+	if switching && g.cfg.Settings.Mainland && target != reject {
+		g.schedule()
 	}
 	return nil
 }
@@ -173,7 +272,7 @@ func (g *gateway) reconcile() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.wgOK {
-		if err := initNetwork(g.cfg.Settings.AllowICMP); err != nil {
+		if err := initNetwork(); err != nil {
 			g.offline(err)
 			return
 		}
@@ -193,11 +292,14 @@ func (g *gateway) reconcile() {
 			return
 		}
 		g.running = true
+		g.retained = nil
+		g.resetStreaks()
 		g.active = reject
 		g.fault = ""
-		g.health = map[string]Health{}
+		g.schedule()
 		g.lastProbe = time.Time{}
 		g.lastResult = time.Time{}
+		g.bumpConfirm()
 		g.event("WireGuard 和 Mihomo 已就绪")
 	} else {
 		selected, err := current()
@@ -210,8 +312,16 @@ func (g *gateway) reconcile() {
 			return
 		}
 		target := g.active
-		if stale(g.lastResult, g.cfg) {
+		if target == direct && stale(g.lastResult, g.cfg) {
 			target = reject
+		} else if !g.permitted(target) {
+			if target != reject && target != direct && !g.overseas(target, tcpCheck) && slices.Contains(g.cfg.Order, target) {
+				g.pending = target
+			}
+			target = reject
+			g.schedule()
+		} else if g.cfg.Settings.Mainland {
+			g.schedule()
 		}
 		if err = g.apply(target); err != nil {
 			g.offline(err)
@@ -249,7 +359,7 @@ func probeTargets(id string, targets []string, check func(string, string) (int, 
 	return sample{0, known}
 }
 
-func testNodes(ids []string, targets []string) map[string]sample {
+func (g *gateway) testNodes(ids []string, targets []string, rev uint64) map[string]sample {
 	results := map[string]sample{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -259,7 +369,7 @@ func testNodes(ids []string, targets []string) map[string]sample {
 		wg.Add(1)
 		go func() {
 			defer func() { <-slots; wg.Done() }()
-			result := probeTargets(id, targets, probe)
+			result := g.checkDelay(id, rev, targets)
 			mu.Lock()
 			results[id] = result
 			mu.Unlock()
@@ -268,63 +378,31 @@ func testNodes(ids []string, targets []string) map[string]sample {
 	wg.Wait()
 	return results
 }
-func (g *gateway) round(force bool) {
-	g.mu.Lock()
-	if !g.running || g.probing || len(g.cfg.Order) == 0 || (!force && time.Since(g.lastProbe) < time.Duration(g.cfg.Settings.Interval)*time.Second) {
-		g.mu.Unlock()
-		return
-	}
-	g.probing = true
-	g.lastProbe = time.Now()
-	rev, ids, targets := g.revision, slices.Clone(g.cfg.Order), g.cfg.Settings.Probes
-	g.mu.Unlock()
-	// Do not wait for hundreds of slower backups to finish before bringing
-	// the first healthy proxy online. Direct access requires a complete round.
-	for start := 0; start < len(ids); start += 8 {
-		end := min(start+8, len(ids))
-		results := testNodes(ids[start:end], targets)
-		g.mu.Lock()
-		if rev != g.revision {
-			g.probing = false
-			g.mu.Unlock()
-			g.schedule()
-			return
-		}
-		for id, r := range results {
-			g.health[id] = g.health[id].sample(r.delay, r.known)
-		}
-		complete := end == len(ids)
-		next := g.batchTarget(complete)
-		// Partial results must never extend an emergency direct authorization.
-		if complete || (next != direct && next != reject) {
-			g.lastResult = time.Now()
-		}
-		if next != g.active {
-			if err := g.apply(next); err != nil {
-				g.offline(err)
-				g.probing = false
-				g.mu.Unlock()
-				return
-			}
-		}
-		if complete {
-			g.probing = false
-		}
-		g.mu.Unlock()
-	}
-}
 func (g *gateway) run() {
-	tick := time.NewTicker(4 * time.Second)
+	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	maintenance := time.NewTicker(4 * time.Second)
+	defer maintenance.Stop()
+	g.reconcile()
+	g.checkFeeds()
+	g.background()
 	for {
-		g.reconcile()
-		go g.round(false)
-		g.checkFeeds()
-		g.checkPending()
 		select {
+		case <-maintenance.C:
+			g.reconcile()
+			g.checkFeeds()
 		case <-tick.C:
+			g.background()
+			go g.round(false)
 		case <-g.trigger:
-			go g.round(true)
+			g.mu.Lock()
+			running := g.running
+			g.mu.Unlock()
+			if !running {
+				g.reconcile()
+			} else {
+				go g.round(true)
+			}
 		}
 	}
 }

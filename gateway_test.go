@@ -16,41 +16,21 @@ import (
 )
 
 func TestPriorityAndRecovery(t *testing.T) {
-	c := Config{Order: []string{"a", "b"}}
-	h := map[string]Health{}
-	check := func(want string) {
-		t.Helper()
-		if got := choose(c, h); got != want {
-			t.Fatalf("want %s, got %s", want, got)
-		}
+	h := Health{}.sample(100, true).sample(0, true)
+	if h.State != "up" || h.Fail != 1 {
+		t.Fatal(h)
 	}
-	check(reject)
-	h["a"] = Health{}.sample(100, true)
-	h["b"] = Health{}.sample(5, true)
-	check("a")
-	h["a"] = h["a"].sample(0, true)
-	check("a")
-	h["a"] = h["a"].sample(0, true)
-	check("b")
-	h["a"] = h["a"].sample(20, true)
-	check("b")
-	h["a"] = h["a"].sample(0, false)
-	h["a"] = h["a"].sample(22, true)
-	check("b")
-	h["a"] = h["a"].sample(23, true)
-	check("a")
-	c.Order = []string{"b", "a"}
-	check("b")
-	for _, id := range c.Order {
-		h[id] = h[id].sample(0, true).sample(0, true)
+	h = h.sample(0, true)
+	if h.State != "down" {
+		t.Fatal(h)
 	}
-	check(reject)
-	c.Settings.AllowDirect = true
-	check(direct)
-	h["a"] = h["a"].sample(0, false)
-	check(reject)
-	c.Order = nil
-	check(reject)
+	h = h.sample(10, true).sample(0, false).sample(12, true)
+	if h.State != "recovering" || h.Success != 1 {
+		t.Fatal(h)
+	}
+	if h.sample(14, true).State != "up" {
+		t.Fatal("two recovery checks required")
+	}
 }
 func TestSubscriptionIsolation(t *testing.T) {
 	raw := []byte(`rules: ["MATCH,DIRECT"]
@@ -191,6 +171,9 @@ rules: ["MATCH,DIRECT"]`
 	if err != nil || len(nodes) != 2 || nodes[0].ID == nodes[1].ID {
 		t.Fatalf("provider isolation: %v", err)
 	}
+	if nodes[0].Name != "A" || nodes[1].Name != "A" || nodes[0].Provider == "" || nodes[0].Provider == nodes[1].Provider {
+		t.Fatalf("provider names: %+v %+v", nodes[0], nodes[1])
+	}
 	for _, bad := range []string{
 		"<html><body>login</body></html>",
 		"proxy-providers: {a: {type: file, path: /private}}",
@@ -289,18 +272,7 @@ func TestBulkCandidates(t *testing.T) {
 	if _, err = candidateOrder(c, "order", left); err == nil {
 		t.Fatal("reorder removed unselected nodes")
 	}
-	c.Settings.AllowDirect = true
-	g := gateway{cfg: c, active: reject, health: map[string]Health{}}
-	for _, id := range c.Order {
-		g.health[id] = Health{State: "down"}
-	}
-	if g.batchTarget(false) != reject || g.batchTarget(true) != direct {
-		t.Fatal("direct requires a complete automatic round")
-	}
-	g.health["d"] = Health{State: "up"}
-	if g.batchTarget(false) != "d" {
-		t.Fatal("healthy candidate should be usable before remaining checks finish")
-	}
+
 }
 
 func TestSubscriptionSkipDedupAndMergeProviders(t *testing.T) {
@@ -324,26 +296,32 @@ proxy-providers:
 		t.Fatalf("got len=%d skipped=%d renamed=%d", len(nodes), skipped, renamed)
 	}
 	names := []string{nodes[0].Name, nodes[1].Name, nodes[2].Name}
-	if !slices.Equal(names, []string{"上海", "上海 #2", "backup · 广州"}) {
+	if !slices.Equal(names, []string{"上海", "上海 #2", "广州"}) {
 		t.Fatalf("unexpected merged names: %v", names)
+	}
+	if nodes[0].Provider != "" || nodes[1].Provider != "" || nodes[2].Provider != "backup" {
+		t.Fatalf("provider metadata: %q %q %q", nodes[0].Provider, nodes[1].Provider, nodes[2].Provider)
+	}
+	if nodes[0].ID == nodes[2].ID {
+		t.Fatal("direct and provider nodes must keep distinct IDs")
 	}
 }
 
 func TestStaleWindowScaling(t *testing.T) {
 	small := Config{
 		Order:    []string{"1", "2", "3"},
-		Settings: Settings{Interval: 30, Probes: []string{"https://a.example", "https://b.example"}},
+		Settings: Settings{Monitor: true, Interval: 30, Probes: []string{"https://a.example", "https://b.example"}},
 	}
-	if got := staleWindow(small); got != 55*time.Second {
-		t.Fatalf("small window = %v, want 55s", got)
+	if got := staleWindow(small); got != 73*time.Second {
+		t.Fatalf("small window = %v, want 73s", got)
 	}
 	largeOrder := make([]string, 48)
 	large := Config{
 		Order:    largeOrder,
-		Settings: Settings{Interval: 30, Probes: []string{"https://a.example", "https://b.example"}},
+		Settings: Settings{Monitor: true, Interval: 30, Probes: []string{"https://a.example", "https://b.example"}},
 	}
-	if got := staleWindow(large); got != 97*time.Second {
-		t.Fatalf("large window = %v, want 97s", got)
+	if got := staleWindow(large); got != 613*time.Second {
+		t.Fatalf("large window = %v, want 613s", got)
 	}
 }
 
@@ -386,17 +364,16 @@ func TestPerIPLoginRateLimitAndJSONError(t *testing.T) {
 	}
 }
 
-func TestFirewallICMPModesAndPasswordLength(t *testing.T) {
-	modeB := firewall(false)
-	if !strings.Contains(modeB, `iifname "wg0" meta l4proto icmp icmp type echo-request accept`) {
+func TestFirewallICMPAndPasswordLength(t *testing.T) {
+	modeB := firewall()
+	if !strings.Contains(modeB, `iifname "wg0" ip daddr @gateway4 meta l4proto icmp icmp type echo-request accept`) {
 		t.Fatal("default mode B must allow pinging gateway")
 	}
 	if strings.Contains(modeB, `iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto icmp`) {
 		t.Fatal("default mode B must not forward ICMP to cn-tun")
 	}
-	modeC := firewall(true)
-	if !strings.Contains(modeC, `iifname "wg0" oifname "cn-tun" iifname @open_if meta l4proto icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept`) {
-		t.Fatal("mode C must allow IPv4 ICMP forwarding to cn-tun")
+	if strings.Contains(modeB, "time-exceeded") || !strings.Contains(modeB, "@udp_if") || !strings.Contains(modeB, "udp dport 53 accept") {
+		t.Fatal("UDP and ICMP protections missing")
 	}
 	t.Setenv("ADMIN_PASSWORD", strings.Repeat("a", 73))
 	if _, err := openGateway(filepath.Join(t.TempDir(), "long.db")); err == nil || !strings.Contains(err.Error(), "10–72") {

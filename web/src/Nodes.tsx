@@ -22,6 +22,7 @@ import {
   ArrowUpToLine,
 } from "lucide-react";
 import { type Feed, type State, stamp, bytes } from "./api";
+import { udpSummary } from "./Policy";
 
 function SortRow({ id, children }: { id: string; children: React.ReactNode }) {
   const { setNodeRef, attributes, listeners, transform, transition } =
@@ -50,8 +51,18 @@ type Props = {
   reload: () => Promise<void>;
   edit: (feed?: Feed) => void;
   remove: (feed: Feed) => void;
+  select: (id: string) => void;
+  choosing: string;
 };
-export function Nodes({ s, run, edit, remove, reload }: Props) {
+export function Nodes({
+  s,
+  run,
+  edit,
+  remove,
+  reload,
+  select,
+  choosing,
+}: Props) {
   const [expanded, setExpanded] = useState(false);
   const nodes = s.Feeds.flatMap((f) =>
     f.Nodes.map((n) => ({ ...n, source: f.Name, feed: f.ID })),
@@ -77,7 +88,7 @@ export function Nodes({ s, run, edit, remove, reload }: Props) {
           </button>
         </header>
         {!s.Feeds.length && (
-          <p>粘贴订阅地址或上传本地文件，导入后选择允许使用的回国节点。</p>
+          <p>粘贴订阅地址或上传本地文件，导入后选择允许使用的出口节点。</p>
         )}
         {s.Feeds.map((f) => (
           <div className="row" key={f.ID}>
@@ -90,8 +101,10 @@ export function Nodes({ s, run, edit, remove, reload }: Props) {
               ) : (
                 <>
                   <p>
-                    {f.Nodes.length} 个节点 · 每 {f.Hours} 小时 · 上次成功{" "}
-                    {stamp(f.Updated)} · 下次 {stamp(f.Next)}
+                    {f.Nodes.length} 个节点 ·{" "}
+                    {f.Hours ? "每 " + f.Hours + " 小时" : "仅手动更新"} ·
+                    上次成功 {stamp(f.Updated)}{" "}
+                    {f.Next ? "· 下次 " + stamp(f.Next) : ""}
                   </p>
                   <p>
                     剩余 {bytes(f.Remaining)}　到期{" "}
@@ -135,7 +148,11 @@ export function Nodes({ s, run, edit, remove, reload }: Props) {
           </h2>
           <div className="tools">
             <span className="muted">
-              {s.Probing ? "正在检查…" : "稳定恢复后自动切回"}
+              {s.Probing
+                ? "正在检查…"
+                : s.Settings.Restore
+                  ? "稳定恢复后自动切回"
+                  : "自动回切已关闭"}
             </span>
             {s.Order.length > 1 && (
               <button
@@ -180,11 +197,26 @@ export function Nodes({ s, run, edit, remove, reload }: Props) {
                   <div className="grow">
                     <b>{n.Name}</b>
                     <p>
-                      {n.source} {s.Active === id ? " · 正在使用" : ""}
+                      {n.source}
+                      {n.Provider ? " · " + n.Provider : ""}{" "}
+                      {s.Active === id ? " · 正在使用" : ""}
+                      {choosing === id ? " · 正在确认" : ""}
+                      {s.Settings.Mainland &&
+                        (n.Checks[0].Code && n.Checks[0].Code !== "CN"
+                          ? " · 地区不符，已排除"
+                          : n.Checks[0].Valid && n.Checks[0].Code === "CN"
+                            ? " · 中国大陆"
+                            : " · 待确认 TCP 地区")}
+                      {s.Active === id ? " · " + udpSummary(n, s) : ""}
                     </p>
                   </div>
                   <Delay node={n} />
                   <div className="tools">
+                    {s.Active !== id && (
+                      <button type="button" onClick={() => select(id)}>
+                        使用
+                      </button>
+                    )}
                     <button
                       title="设为首选"
                       disabled={!i}
